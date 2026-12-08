@@ -48,7 +48,7 @@ class SearchResponse(BaseModel):
 
 
 class IngestRequest(BaseModel):
-    video_url: str
+    youtube_url: str   # scoped to what the pipeline supports: YouTube via yt-dlp
     language: str = "en"   # ASR routing tag; mirrors ingest_and_convert's default
 
 
@@ -73,7 +73,7 @@ async def lifespan(app: FastAPI):
     logger.info(f"Loading embedding model '{config.MODEL_NAME}' (this takes ~100s on first cold load)...")
     app.state.model = SentenceTransformer(config.MODEL_NAME)
     logger.info("Model loaded. Connecting to Qdrant Cloud...")
-    app.state.qdrant = QdrantClient(url=config.QDRANT_URL, api_key=config.QDRANT_API_KEY)
+    app.state.qdrant = QdrantClient(url=config.QDRANT_URL, api_key=config.QDRANT_API_KEY, port=443)
     app.state.ready = True
     logger.info(f"Ready. Collection='{config.COLLECTION_NAME}', url='{config.QDRANT_URL}'")
     yield
@@ -157,8 +157,8 @@ def ingest(req: IngestRequest):
         with conn:  # transaction: commit on success, rollback on error
             with conn.cursor() as cur:
                 cur.execute(
-                    "INSERT INTO jobs (video_url, language) VALUES (%s, %s) RETURNING id;",
-                    (req.video_url, req.language),
+                    "INSERT INTO jobs (youtube_url, language) VALUES (%s, %s) RETURNING id;",
+                    (req.youtube_url, req.language),
                 )
                 job_id = cur.fetchone()[0]
     return IngestResponse(job_id=str(job_id))

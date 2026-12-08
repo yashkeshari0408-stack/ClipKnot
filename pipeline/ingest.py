@@ -35,9 +35,10 @@ def ingest_and_convert(url: str, language: str = "en") -> dict:
     applies an 80Hz highpass filter, and records metadata. Completely idempotent.
 
     `language` is a caller-supplied tag written into the metadata contract; the
-    transcription router reads it to pick the ASR engine (e.g. "hi" -> Sarvam,
-    "en" -> Groq). We record it at ingest rather than auto-detecting, which would
-    cost a wasted transcription call. Defaults to "en".
+    transcription router reads it to pick the ASR engine. Every tag currently routes
+    to Groq — Stage 2 decided against Sarvam for retrieval (stage2_spec.md / ADR-001
+    update; Sarvam parked for Stage 4). We record it at ingest rather than
+    auto-detecting, which would cost a wasted transcription call. Defaults to "en".
     """
     start_time = time.time()
     video_id = extract_youtube_id(url)
@@ -126,8 +127,9 @@ if __name__ == "__main__":
         "--language",
         default="en",
         help="Language tag written into each video's metadata; the transcription "
-             "router uses it to pick the ASR engine (e.g. 'hi' -> Sarvam). "
-             "Applies to every URL in this run. Default: en.",
+             "router uses it to pick the ASR engine (every tag currently routes to "
+             "Groq — Sarvam not adopted for retrieval per Stage 2, parked for Stage "
+             "4). Applies to every URL in this run. Default: en.",
     )
     args = parser.parse_args()
 

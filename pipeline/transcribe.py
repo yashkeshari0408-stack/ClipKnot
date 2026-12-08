@@ -28,8 +28,12 @@ RAW_DIR = os.path.join(PROJECT_ROOT, "data", "raw")
 CHUNKS_DIR = os.path.join(PROJECT_ROOT, "data", "chunks")
 TRANSCRIPTS_DIR = os.path.join(PROJECT_ROOT, "data", "transcripts")
 
-# Languages that route to Sarvam (saaras:v3 codemix); everything else -> Groq Whisper.
-SARVAM_LANGUAGES = {"hi", "hi-in"}
+# No language auto-routes to Sarvam: Stage 2 decided against Sarvam for retrieval
+# (window size, not ASR engine, was the relevance lever — stage2_spec.md / ADR-001
+# update). The Sarvam path stays built and callable (transcribe_chunk_routed's
+# "sarvam" branch), parked for Stage 4 editorial-readability. Empty set => everything
+# routes to Groq Whisper; re-populate to reactivate.
+SARVAM_LANGUAGES = set()
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("ClipKnot.Transcribe")
@@ -147,9 +151,10 @@ def transcribe_chunk(chunk_file_path: str) -> dict:
 def resolve_engine(video_id: str) -> str:
     """
     Pick the ASR engine for a video from its ingest metadata language tag.
-    Reads data/raw/{video_id}.json -> "language": hi / hi-IN route to Sarvam,
-    everything else (and any missing/unreadable tag) routes to Groq. We route on a
-    RECORDED tag rather than auto-detecting, which would burn a wasted ASR call.
+    Reads data/raw/{video_id}.json -> "language". Currently every tag routes to
+    Groq: SARVAM_LANGUAGES is empty because Stage 2 decided against Sarvam for
+    retrieval (stage2_spec.md / ADR-001 update; Sarvam parked for Stage 4). We route
+    on a RECORDED tag rather than auto-detecting, which would burn a wasted ASR call.
     """
     meta_path = os.path.join(RAW_DIR, f"{video_id}.json")
     language = "en"

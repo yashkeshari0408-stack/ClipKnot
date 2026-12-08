@@ -47,7 +47,7 @@ def index_semantic_windows(video_id: str | None = None):
                       worker so a single job doesn't re-embed the whole corpus).
     """
     logger.info(f"Connecting to Qdrant Cloud at: {QDRANT_URL}")
-    client = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY)
+    client = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY, port=443)
 
     # 1. Enforce explicit collection schema definition.
     # BGE-M3 emits exactly 1024 dimensions; rank with Cosine similarity.

@@ -51,7 +51,7 @@ logger = logging.getLogger("ClipKnot.Worker")
 def claim_next_job():
     """
     Atomically claim the oldest pending job: flip it to 'processing' and return
-    (id, video_url, language). Returns None when the queue is empty.
+    (id, youtube_url, language). Returns None when the queue is empty.
 
     FOR UPDATE SKIP LOCKED means a second worker skips a row already being claimed
     instead of blocking on it — safe to run N workers.
@@ -70,10 +70,10 @@ def claim_next_job():
                             LIMIT 1
                             FOR UPDATE SKIP LOCKED
                      )
-                    RETURNING id, video_url, language;
+                    RETURNING id, youtube_url, language;
                     """
                 )
-                return cur.fetchone()  # (id, video_url, language) or None
+                return cur.fetchone()  # (id, youtube_url, language) or None
 
 
 def _update(sql, params):
@@ -114,13 +114,13 @@ def _require_ok(result, stage):
     return result
 
 
-def process_job(job_id, video_url, language):
+def process_job(job_id, youtube_url, language):
     """
     Run ingest -> split -> transcribe -> merge -> chunk -> index for one video.
     Returns the resolved video_id on success; raises on any stage failure.
     """
     # 1. ingest + convert (resolves the YouTube id)
-    ingest_res = _require_ok(ingest_and_convert(video_url, language=language), "ingest")
+    ingest_res = _require_ok(ingest_and_convert(youtube_url, language=language), "ingest")
     video_id = ingest_res["video_id"]
     set_video_id(job_id, video_id)  # visible in /jobs while the rest runs
     logger.info("job %s resolved video_id=%s", job_id, video_id)
@@ -168,11 +168,11 @@ def main():
             time.sleep(POLL_INTERVAL_S)
             continue
 
-        job_id, video_url, language = job
-        logger.info("Claimed job %s: url=%s lang=%s", job_id, video_url, language)
+        job_id, youtube_url, language = job
+        logger.info("Claimed job %s: url=%s lang=%s", job_id, youtube_url, language)
 
         try:
-            video_id = process_job(job_id, video_url, language)
+            video_id = process_job(job_id, youtube_url, language)
             mark_completed(job_id, video_id)
             logger.info("Job %s completed -> video_id=%s", job_id, video_id)
         except Exception as exc:

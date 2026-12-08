@@ -22,3 +22,5 @@ Use managed ASR APIs as primary: Groq Whisper Large v3 for English, Sarvam AI fo
 
 ## Notes
 Groq free tier ~2,000 audio requests/day (verify in console). Pre-converting to 16kHz mono before upload reportedly improves accuracy ~15%.
+
+Router default (transcribe.py) confirmed set to Groq-for-all languages as of [08-08-2026] — SARVAM_LANGUAGES is empty, not deleted. Sarvam remains callable, parked for Stage 4 activation.

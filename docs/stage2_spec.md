@@ -1,47 +1,35 @@
+# ClipKnot — Stage 2 Spec (CLOSED)
 
-# ClipKnot — Stage 2 Spec (v2)
+> Supersedes stage2_spec_v2.md. Stage 2 is complete as of this version. Audio
+> enhancement (formerly priority #5) is moved out of Stage 2 entirely — see
+> "Moved out" section below.
 
-> Supersedes stage2_spec.md v1. Reordered again — v1 was itself evidence-based but its premise (ASR noise caps relevance) was tested directly and falsified. This version reflects what was actually found, not what was assumed going in.
+## Final status
 
-## What changed and why
+| # | Item | Status |
+|---|---|---|
+| 1 | Chunker window retune | ✅ Done — measured (+0.012–0.017 mean lift), re-indexed into `clipknot_chunks`, verified live via `/search` |
+| 2 | Confidence gate | ✅ Done — empirically corrected to `avg_logprob < -1.0` only (the other two ADR-010 thresholds were miscalibrated for Devanagari, dropped), wired into `merge.py`, cross-verified via `diagnose_gate.py` |
+| 3 | Sarvam routing | Parked → moved to Stage 4 (editorial-input-quality decision, not a retrieval fix — see ADR-001 update, stage2_spec_v2). Router (`transcribe.py`), `transcribe_sarvam.py`, language-tag ingest flow all built and preserved, not activated. |
+| 4 | Async ingest | ✅ Done — Neon jobs table, `POST /ingest` + `GET /jobs/{id}`, single polling worker, atomic job-claim, verified end-to-end with a real job run (pending→processing→completed observed) |
+| 5 | Audio enhancement | **Moved out of Stage 2** — see below |
 
-v1 assumed: relevance ceiling (0.42–0.54) = garbled Hindi ASR → fix = route to Sarvam.
+## Moved out: audio enhancement → later stage (post Stage 4, evidence-gated)
 
-Tested directly (two controlled experiments, real production pipeline output):
-- Clean Sarvam transcripts vs garbled Groq transcripts: **no meaningful retrieval difference** (~0.009 mean, noise-level at n=3).
-- Tight windows (~4 sentences) vs wide windows (45s), same transcripts: **+0.017 mean lift, identical for both engines**.
+Original placement (v1/v2) was "last priority, gated on the confidence gate showing noise-caused failures." That gate has now run on real data (299 segments) and found **zero evidence of noise-caused failures** — the 9 flagged segments are crosstalk/fragments/degenerate loops, not audio-quality issues an `afftdn`/DeepFilterNet pass would fix (ADR-010 update, confidence gate report).
 
-**Conclusion: the ceiling is a windowing/semantic-dilution problem, not an ASR-engine problem.** Confirmed by two independent tests (an early sliding-window spike, and this controlled tight-vs-wide comparison) landing on the same explanation weeks apart.
+Given that, building the enhancement stack (ffmpeg noise-floor check → DeepFilterNet/Demucs escalation → A/B verification, per ADR-003) now would be speculative infrastructure with **no current evidence it's needed** — the same pattern this project has repeatedly avoided (VAD-early, HF-cloud, per-content routing, multi-worker). Moved to a later stage, to be revisited only if:
+- A future video's confidence-gate output specifically implicates audio noise (not crosstalk/fragments) as the flagged-segment cause, or
+- Real newsroom field-report footage (as opposed to studio debate audio) is ingested, where noise is a genuinely different and more likely problem than what's been tested so far.
 
-## Priority order (v2, evidence-based)
+ADR-003 stands as written (the conditional/A/B-tested design is still correct *if and when* built) — only the trigger for building it has moved later and become stricter.
 
-### 1. Tighten chunker window size — NEW priority #1
-Reduce `chunker.py`'s target window from ~30-45s toward the tight-window shape that scored best (~4 sentences / ~15-20s, small overlap). Engine-agnostic — helps whichever ASR is used. Cheap: parameter change + re-index, no new integration.
-- Re-run the existing 3-query eval after tightening to confirm the lift holds at production scale.
-- Watch for the tradeoff this reintroduces: tighter windows = more windows = more Qdrant points + slightly higher embedding cost. Acceptable given BGE-M3's measured local performance (ADR-012).
+## Stage 2 done means — achieved
+Chunker retuned + re-validated ✅ · gate built with engine-branching (Groq real thresholds, Sarvam bypass via structural None-check) ✅ · async ingest working end-to-end ✅ · Sarvam formally parked as Stage 4 input with router/integration preserved and documented ✅ · enhancement stack explicitly deferred with a clear, evidence-based re-trigger condition ✅
 
-### 2. Confidence gate — still worth building, reframed
-No longer "the fix for the noise ceiling" (there wasn't one on this video). Still legitimate as: (a) genuine defense against rare bad segments, (b) required infrastructure since Groq segments carry real avg_logprob/no_speech_prob and Sarvam segments don't (confidence_source: sarvam_none) — the gate must branch on this regardless of which engine's used.
-
-### 3. Sarvam — RESCOPED from Stage 2 retrieval fix to Stage 4 editorial-input-quality decision
-Not adopted for retrieval (no measured benefit). Kept for **transcript readability**: properly punctuated (317 sentences vs Groq's 2 unpunctuated blobs on the same 36-min video), correctly spelled Hindi. This matters for Stage 4's editorial agent (clip captions, draft articles — ADR-005), which needs clean sentence boundaries and readable text, not for search ranking.
-- Revisit when Stage 4 is scoped. Router (`transcribe.py`), `transcribe_sarvam.py`, and the language-tag ingest flag are already built and validated — this is a real, working option to activate later, not a discarded experiment.
-- `clipsutra_chunks` collection stays as-is; no re-index to Sarvam-sourced content on current evidence.
-
-### 4. Async ingest (jobs table)
-Unchanged from v1 — justified by real blocking pain (ADR-011), not a quality fix. Search stays synchronous (ADR-014).
-
-### 5. Audio enhancement — still last, still likely unnecessary
-Unchanged reasoning from v1: confidence-gate telemetry already showed clean audio (9/299 segments flagged). Now doubly de-prioritized — if ASR engine barely moves relevance, audio enhancement (a lever aimed at ASR input quality) is even less likely to be the answer. Build only if a future video's gate output specifically implicates noise.
-
-### 6
-"Free-tier budget is tight (~100 credits, ~70 consumed in this investigation) — factor into Stage 4 scoping, don't treat Sarvam as freely re-testable like Groq." That's the kind of constraint that should shape how Stage 4 gets planned, not get rediscovered the hard way mid-build.
-
-## What this means for evidence discipline going in
-n=1 video, n=3 queries. The windowing finding is corroborated twice (independently, weeks apart) so it's trustworthy directionally. Before fully committing engineering time past a parameter tune, a cheap sanity step: re-run the same tight-vs-wide comparison on one more video (ideally a second Hindi debate) to confirm the +0.017 lift generalizes before treating it as settled.
+## What's next (per Yash's direction)
+1. Frontend catch-up — wire the Next.js UI to the async `/ingest` + `/jobs/{id}` flow (currently only `/search` is wired; new-video submission requires `/docs` or curl).
+2. Second-video validation — run a genuinely new Hindi debate through the full async pipeline end-to-end. This is the first real test of: the async worker under real (non-cached) conditions, whether the chunker retune and gate thresholds generalize past n=1, and whether the Urdu-script/special-token cosmetic issue (future_check.md) recurs.
 
 ## Relevant ADRs
-001 (ASR choice — Sarvam scope narrowed) · 002 (jobs table) · 003 (enhancement, deprioritized) · 004 (Redis) · 005 (editorial agent — Sarvam's new home) · 008 (diarization) · 009 (chunking) · 010 (trust ASR / gate — evidence update: ASR was NOT the primary cap) · 011 (sync→async) · 012 (BGE-M3) · 013 (ASR resilience) · 014 (frontend/backend separation)
-
-## Done means
-Chunker retuned + re-validated on the 3-query eval → gate built with engine-branching for missing Sarvam confidence → async ingest working → Sarvam formally parked as a Stage 4 input, with router/integration preserved and documented → enhancement stack untouched unless evidence demands it.
+001 (ASR choice — Sarvam scope narrowed) · 002 (jobs table) · 003 (enhancement — deferred further, trigger tightened) · 004 (Redis) · 005 (editorial agent) · 008 (diarization) · 009 (chunking) · 010 (trust ASR / gate — fully evidence-updated) · 011 (sync→async, fulfilled) · 012 (BGE-M3) · 013 (ASR resilience) · 014 (frontend/backend separation) · 015 (multi-worker deferred) · 016 (Qdrant Cloud) · 017 (async ingest)

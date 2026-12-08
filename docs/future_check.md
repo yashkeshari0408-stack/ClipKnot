@@ -47,3 +47,19 @@ Resolved by ADR-016: cloud Qdrant is a managed API connection, not local
 infrastructure — doesn't conflict with CLAUDE.md's "Docker/WSL2 reserved for
 the Kubernetes stage" constraint, which was written with local dev tooling in
 mind. See ADR-016 for the full reasoning.
+
+### Home ISP blocks outbound TCP/5432 — Neon (Postgres) requires hotspot
+Confirmed: home network blocks outbound port 5432; mobile hotspot doesn't.
+Neon's serverless HTTP driver (port 443) is JS-only, not usable from
+psycopg2/Python — so backend + worker must run on hotspot (or a network
+that permits 5432) until/unless the home network's firewall is reconfigured.
+Not urgent to fix; just remember before any future "why won't Neon connect"
+confusion.
+
+
+### Qdrant Cloud free-tier pauses after inactivity — confirmed
+Hit this for real after a ~3-week gap: cluster paused, requests returned a
+plain-text 404 (not JSON — a router-level "no such route" response, not a
+Qdrant API error). Fix: resume from the Qdrant Cloud dashboard, one click.
+Check dashboard status FIRST whenever returning to the project after a gap —
+don't debug code before ruling this out. Likely applies to Neon too eventually.
