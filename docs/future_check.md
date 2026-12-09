@@ -48,13 +48,8 @@ infrastructure — doesn't conflict with CLAUDE.md's "Docker/WSL2 reserved for
 the Kubernetes stage" constraint, which was written with local dev tooling in
 mind. See ADR-016 for the full reasoning.
 
-### Home ISP blocks outbound TCP/5432 — Neon (Postgres) requires hotspot
-Confirmed: home network blocks outbound port 5432; mobile hotspot doesn't.
-Neon's serverless HTTP driver (port 443) is JS-only, not usable from
-psycopg2/Python — so backend + worker must run on hotspot (or a network
-that permits 5432) until/unless the home network's firewall is reconfigured.
-Not urgent to fix; just remember before any future "why won't Neon connect"
-confusion.
+### Home ISP blocks outbound TCP/5432 (and 6333) — resolved via port 443 ✅
+Confirmed: restricted/home networks can block outbound TCP/5432 (Neon) and TCP/6333 (Qdrant default). Resolved in code: `shared/db.py` now uses Neon's HTTPS `/sql` endpoint via `httpx` on port `443` (replacing `psycopg2`/5432), and `backend/main.py` + `pipeline/index.py` pass `port=443` to `QdrantClient`. Works on restricted Wi-Fi without needing a hotspot.
 
 
 ### Qdrant Cloud free-tier pauses after inactivity — confirmed

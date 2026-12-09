@@ -2,3 +2,5 @@ fastapi
 uvicorn[standard]
 qdrant-client
 sentence-transformers
+httpx
+python-dotenv

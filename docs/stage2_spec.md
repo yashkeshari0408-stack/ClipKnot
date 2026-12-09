@@ -28,8 +28,8 @@ ADR-003 stands as written (the conditional/A/B-tested design is still correct *i
 Chunker retuned + re-validated ✅ · gate built with engine-branching (Groq real thresholds, Sarvam bypass via structural None-check) ✅ · async ingest working end-to-end ✅ · Sarvam formally parked as Stage 4 input with router/integration preserved and documented ✅ · enhancement stack explicitly deferred with a clear, evidence-based re-trigger condition ✅
 
 ## What's next (per Yash's direction)
-1. Frontend catch-up — wire the Next.js UI to the async `/ingest` + `/jobs/{id}` flow (currently only `/search` is wired; new-video submission requires `/docs` or curl).
-2. Second-video validation — run a genuinely new Hindi debate through the full async pipeline end-to-end. This is the first real test of: the async worker under real (non-cached) conditions, whether the chunker retune and gate thresholds generalize past n=1, and whether the Urdu-script/special-token cosmetic issue (future_check.md) recurs.
+1. ✅ Frontend catch-up — wired the Next.js UI (`frontend/app/page.tsx`) to the async `/ingest` + `/jobs/{id}` flow.
+2. Second-video validation — run a genuinely new Hindi debate through the full async pipeline end-to-end via the UI. This is the first real test of: the async worker under real (non-cached) conditions, whether the chunker retune and gate thresholds generalize past n=1, and whether the Urdu-script/special-token cosmetic issue (future_check.md) recurs.
 
 ## Relevant ADRs
 001 (ASR choice — Sarvam scope narrowed) · 002 (jobs table) · 003 (enhancement — deferred further, trigger tightened) · 004 (Redis) · 005 (editorial agent) · 008 (diarization) · 009 (chunking) · 010 (trust ASR / gate — fully evidence-updated) · 011 (sync→async, fulfilled) · 012 (BGE-M3) · 013 (ASR resilience) · 014 (frontend/backend separation) · 015 (multi-worker deferred) · 016 (Qdrant Cloud) · 017 (async ingest)

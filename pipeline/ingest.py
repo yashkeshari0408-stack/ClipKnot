@@ -21,7 +21,7 @@ os.makedirs(RAW_DIR, exist_ok=True)
 
 def extract_youtube_id(url: str) -> Optional[str]:
     """Safely extracts the unique 11-character YouTube video ID."""
-    with yt_dlp.YoutubeDL({'quiet': True, 'no_warnings': True}) as ydl:
+    with yt_dlp.YoutubeDL({'quiet': True, 'no_warnings': True, 'source_address': '0.0.0.0', 'socket_timeout': 30}) as ydl:
         try:
             info = ydl.extract_info(url, download=False)
             return info.get('id')
@@ -65,6 +65,10 @@ def ingest_and_convert(url: str, language: str = "en") -> dict:
         'quiet': True,
         'no_warnings': True,
         'remote_components': ['ejs:github'], # 2026 signature engine bypass
+        'source_address': '0.0.0.0',         # force IPv4 to avoid googlevideo IPv6 timeouts
+        'socket_timeout': 30,
+        'retries': 5,
+        'fragment_retries': 5,
     }
 
     try:
