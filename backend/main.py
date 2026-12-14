@@ -14,13 +14,14 @@ Note: startup takes ~100s while the model loads. Hit GET /health to know when
 import sys
 import os
 import uuid
+import shutil
 import logging
 from contextlib import asynccontextmanager, closing
 
 from fastapi import FastAPI, Query, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from qdrant_client import QdrantClient
+from qdrant_client import QdrantClient, models
 from sentence_transformers import SentenceTransformer
 
 # Make shared/ importable regardless of launch dir
@@ -38,13 +39,36 @@ class SearchHit(BaseModel):
     start_s: float          # drives the video seek — keep float precision, do NOT round/int
     end_s: float
     text: str               # preview snippet
+    video_id: str | None = None
     title: str | None = None
     source_url: str | None = None
 
 
+class VideoSearchGroup(BaseModel):
+    video_id: str
+    title: str | None = None
+    source_url: str | None = None
+    top_score: float
+    hits: list[SearchHit]
+
+
 class SearchResponse(BaseModel):
     query: str
+    groups: list[VideoSearchGroup]
     hits: list[SearchHit]
+
+
+class VideoMoreResponse(BaseModel):
+    video_id: str
+    hits: list[SearchHit]
+    has_more: bool
+
+
+class IndexedVideo(BaseModel):
+    video_id: str
+    title: str | None = None
+    source_url: str | None = None
+    chunk_count: int
 
 
 class IngestRequest(BaseModel):
@@ -74,6 +98,12 @@ async def lifespan(app: FastAPI):
     app.state.model = SentenceTransformer(config.MODEL_NAME)
     logger.info("Model loaded. Connecting to Qdrant Cloud...")
     app.state.qdrant = QdrantClient(url=config.QDRANT_URL, api_key=config.QDRANT_API_KEY, port=443)
+    if app.state.qdrant.collection_exists(config.COLLECTION_NAME):
+        app.state.qdrant.create_payload_index(
+            collection_name=config.COLLECTION_NAME,
+            field_name="video_id",
+            field_schema=models.PayloadSchemaType.KEYWORD,
+        )
     app.state.ready = True
     logger.info(f"Ready. Collection='{config.COLLECTION_NAME}', url='{config.QDRANT_URL}'")
     yield
@@ -101,47 +131,212 @@ def health():
     return {"status": "ok" if ready else "loading"}
 
 
+def _point_to_hit(point) -> SearchHit:
+    p = point.payload or {}
+    return SearchHit(
+        score=point.score,
+        start_s=p.get("start_s"),
+        end_s=p.get("end_s"),
+        text=p.get("text", ""),
+        video_id=p.get("video_id"),
+        title=p.get("title"),
+        source_url=p.get("source_url"),
+    )
+
+
+def _lexical_bonus(query: str, text: str, title: str | None) -> float:
+    """Small ranking boost when query tokens appear literally in text (and tiny tiebreaker for title)."""
+    tokens = [t.lower() for t in query.split() if len(t) >= 2]
+    if not tokens:
+        return 0.0
+    text_lower = text.lower()
+    text_hits = sum(1 for t in tokens if t in text_lower)
+    bonus = 0.05 * (text_hits / len(tokens)) if text_hits else 0.0
+    if title:
+        title_lower = title.lower()
+        title_hits = sum(1 for t in tokens if t in title_lower)
+        bonus += 0.01 * (title_hits / len(tokens))
+    return bonus
+
+
 @app.get("/search", response_model=SearchResponse)
 def search(
     q: str = Query(..., min_length=1, description="search query (Hindi/English/Hinglish)"),
-    top_k: int = Query(config.DEFAULT_TOP_K, ge=1, le=50),
+    max_videos: int = Query(config.DEFAULT_MAX_VIDEOS, ge=1, le=50),
+    per_video_k: int = Query(config.DEFAULT_GROUP_SIZE, ge=1, le=20),
+    min_score: float = Query(0.0, ge=0.0, le=1.0),
 ):
     if not getattr(app.state, "ready", False):
         raise HTTPException(status_code=503, detail="Model still loading, try again shortly.")
 
     model = app.state.model
     client = app.state.qdrant
-
-    # ── CRITICAL: encode the query EXACTLY as index.py encoded the documents. ──
-    # VERIFY against your index.py encode line. If index.py passed
-    # normalize_embeddings=True, add it here too. Any mismatch silently
-    # corrupts cosine scores. Mirror it precisely.
-    # VERIFIED against pipeline/index.py:88 — documents were encoded with
-    # `model.encode(window_texts, show_progress_bar=False)` (no normalize_embeddings).
-    # show_progress_bar doesn't affect the vector, so a bare encode is identical here.
     query_vector = model.encode(q).tolist()   # matches index.py encode exactly
+    threshold = min_score if min_score > 0 else None
 
-    # qdrant-client 1.18 removed .search(); use query_points (query= not query_vector=).
-    response = client.query_points(
+    groups: list[VideoSearchGroup] = []
+    try:
+        grouped = client.query_points_groups(
+            collection_name=config.COLLECTION_NAME,
+            group_by="video_id",
+            query=query_vector,
+            limit=max_videos,
+            group_size=per_video_k,
+            score_threshold=threshold,
+            with_payload=True,
+        )
+        for g in grouped.groups:
+            group_hits = [_point_to_hit(pt) for pt in g.hits]
+            if not group_hits:
+                continue
+            group_hits.sort(
+                key=lambda h: h.score + _lexical_bonus(q, h.text, h.title),
+                reverse=True,
+            )
+            first = group_hits[0]
+            groups.append(VideoSearchGroup(
+                video_id=str(g.id),
+                title=first.title,
+                source_url=first.source_url,
+                top_score=first.score,
+                hits=group_hits,
+            ))
+    except Exception as exc:
+        # Fallback if payload index is absent or grouping fails: over-fetch and group in Python.
+        logger.warning("query_points_groups failed (%s); falling back to over-fetch grouping.", exc)
+        response = client.query_points(
+            collection_name=config.COLLECTION_NAME,
+            query=query_vector,
+            limit=50,
+            score_threshold=threshold,
+            with_payload=True,
+        )
+        by_video: dict[str, list[SearchHit]] = {}
+        for pt in response.points:
+            hit = _point_to_hit(pt)
+            vid = hit.video_id or "unknown"
+            bucket = by_video.setdefault(vid, [])
+            if len(bucket) < per_video_k:
+                bucket.append(hit)
+        for vid, bucket in list(by_video.items())[:max_videos]:
+            bucket.sort(
+                key=lambda h: h.score + _lexical_bonus(q, h.text, h.title),
+                reverse=True,
+            )
+            groups.append(VideoSearchGroup(
+                video_id=vid,
+                title=bucket[0].title,
+                source_url=bucket[0].source_url,
+                top_score=bucket[0].score,
+                hits=bucket,
+            ))
+
+    groups.sort(
+        key=lambda g: max(h.score + _lexical_bonus(q, h.text, h.title) for h in g.hits),
+        reverse=True,
+    )
+    flat_hits = sorted(
+        (h for g in groups for h in g.hits),
+        key=lambda h: h.score,
+        reverse=True,
+    )
+    return SearchResponse(query=q, groups=groups, hits=flat_hits)
+
+
+@app.get("/search/video", response_model=VideoMoreResponse)
+def search_video_more(
+    q: str = Query(..., min_length=1, description="search query"),
+    video_id: str = Query(..., min_length=1, description="target YouTube video_id"),
+    offset: int = Query(config.DEFAULT_GROUP_SIZE, ge=0, le=500),
+    limit: int = Query(config.DEFAULT_GROUP_SIZE, ge=1, le=20),
+    min_score: float = Query(0.0, ge=0.0, le=1.0),
+):
+    """Fetch additional matching chunks for a single video (used by Load more)."""
+    if not getattr(app.state, "ready", False):
+        raise HTTPException(status_code=503, detail="Model still loading, try again shortly.")
+
+    query_vector = app.state.model.encode(q).tolist()
+    response = app.state.qdrant.query_points(
         collection_name=config.COLLECTION_NAME,
         query=query_vector,
-        limit=top_k,
+        query_filter=models.Filter(
+            must=[models.FieldCondition(key="video_id", match=models.MatchValue(value=video_id))]
+        ),
+        offset=offset,
+        limit=limit + 1,  # probe +1 to report has_more accurately
+        score_threshold=min_score if min_score > 0 else None,
         with_payload=True,
     )
+    points = response.points
+    has_more = len(points) > limit
+    hits = [_point_to_hit(pt) for pt in points[:limit]]
+    return VideoMoreResponse(video_id=video_id, hits=hits, has_more=has_more)
 
-    hits = []
-    for r in response.points:
-        p = r.payload or {}
-        hits.append(SearchHit(
-            score=r.score,
-            start_s=p.get("start_s"),
-            end_s=p.get("end_s"),
-            text=p.get("text", ""),
-            title=p.get("title"),
-            source_url=p.get("source_url"),
-        ))
 
-    return SearchResponse(query=q, hits=hits)
+@app.get("/videos", response_model=list[IndexedVideo])
+def list_videos():
+    """List every video currently indexed in Qdrant with its chunk count."""
+    if not getattr(app.state, "ready", False):
+        raise HTTPException(status_code=503, detail="Model still loading, try again shortly.")
+
+    client = app.state.qdrant
+    if not client.collection_exists(config.COLLECTION_NAME):
+        return []
+
+    by_video: dict[str, IndexedVideo] = {}
+    offset = None
+    while True:
+        points, offset = client.scroll(
+            collection_name=config.COLLECTION_NAME,
+            limit=250,
+            offset=offset,
+            with_payload=["video_id", "title", "source_url"],
+            with_vectors=False,
+        )
+        for pt in points:
+            p = pt.payload or {}
+            vid = p.get("video_id")
+            if not vid:
+                continue
+            entry = by_video.get(vid)
+            if entry is None:
+                by_video[vid] = IndexedVideo(
+                    video_id=vid,
+                    title=p.get("title"),
+                    source_url=p.get("source_url"),
+                    chunk_count=1,
+                )
+            else:
+                entry.chunk_count += 1
+        if offset is None:
+            break
+
+    return sorted(by_video.values(), key=lambda v: (v.title or v.video_id).lower())
+
+
+@app.delete("/videos/{video_id}")
+def delete_video(video_id: str):
+    """Delete a video's vectors from Qdrant (and its local data/videos/{id} folder if present)."""
+    if not getattr(app.state, "ready", False):
+        raise HTTPException(status_code=503, detail="Model still loading, try again shortly.")
+
+    client = app.state.qdrant
+    if client.collection_exists(config.COLLECTION_NAME):
+        client.delete(
+            collection_name=config.COLLECTION_NAME,
+            points_selector=models.FilterSelector(
+                filter=models.Filter(
+                    must=[models.FieldCondition(key="video_id", match=models.MatchValue(value=video_id))]
+                )
+            ),
+            wait=True,
+        )
+
+    local_dir = config.video_paths(video_id)["root"]
+    if os.path.isdir(local_dir):
+        shutil.rmtree(local_dir, ignore_errors=True)
+
+    return {"status": "deleted", "video_id": video_id}
 
 
 # --- Async ingest (Stage 2) ------------------------------------------------

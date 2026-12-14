@@ -1,4 +1,5 @@
 import os
+import sys
 import json
 import logging
 import time
@@ -7,6 +8,12 @@ import subprocess
 from dotenv import load_dotenv
 from groq import Groq
 from groq import RateLimitError, APIStatusError, APITimeoutError, APIConnectionError
+
+# Monorepo absolute path anchoring
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.dirname(SCRIPT_DIR)
+sys.path.insert(0, PROJECT_ROOT)
+from shared import config  # noqa: E402
 
 # Sarvam (Hindi/Hinglish) path lives in a sibling module so the Groq specifics here
 # stay isolated. The import is safe without a Sarvam key — SARVAM_API_KEY is only
@@ -21,13 +28,6 @@ except ModuleNotFoundError:
 
 load_dotenv()  # make the script self-sufficient — loads GROQ_API_KEY from .env
 
-# Monorepo absolute path anchoring
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-PROJECT_ROOT = os.path.dirname(SCRIPT_DIR)
-RAW_DIR = os.path.join(PROJECT_ROOT, "data", "raw")
-CHUNKS_DIR = os.path.join(PROJECT_ROOT, "data", "chunks")
-TRANSCRIPTS_DIR = os.path.join(PROJECT_ROOT, "data", "transcripts")
-
 # No language auto-routes to Sarvam: Stage 2 decided against Sarvam for retrieval
 # (window size, not ASR engine, was the relevance lever — stage2_spec.md / ADR-001
 # update). The Sarvam path stays built and callable (transcribe_chunk_routed's
@@ -38,7 +38,7 @@ SARVAM_LANGUAGES = set()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("ClipKnot.Transcribe")
 
-os.makedirs(TRANSCRIPTS_DIR, exist_ok=True)
+os.makedirs(config.VIDEOS_DIR, exist_ok=True)
 
 # Generous timeout: the 60s default was too short for ~10MB uploads and caused
 # client-side 499s (we hung up while Groq was still transcribing).
@@ -156,7 +156,7 @@ def resolve_engine(video_id: str) -> str:
     retrieval (stage2_spec.md / ADR-001 update; Sarvam parked for Stage 4). We route
     on a RECORDED tag rather than auto-detecting, which would burn a wasted ASR call.
     """
-    meta_path = os.path.join(RAW_DIR, f"{video_id}.json")
+    meta_path = config.video_paths(video_id)["meta"]
     language = "en"
     if os.path.exists(meta_path):
         try:
@@ -207,12 +207,13 @@ def transcribe_video(video_id: str) -> dict:
     are logged and skipped — a single bad chunk does not abort the video — preserving
     the original batch behavior.
     """
-    manifest_path = os.path.join(CHUNKS_DIR, video_id, "manifest.json")
+    paths = config.video_paths(video_id)
+    manifest_path = paths["manifest"]
     if not os.path.exists(manifest_path):
         logger.warning(f"No chunk manifest for {video_id} at {manifest_path}. Run split.py first.")
         return {"status": "error", "video_id": video_id, "message": "missing chunk manifest"}
 
-    video_transcript_dir = os.path.join(TRANSCRIPTS_DIR, video_id)
+    video_transcript_dir = paths["transcripts_dir"]
     os.makedirs(video_transcript_dir, exist_ok=True)
 
     # Load the chunk mapping file data contract
@@ -229,7 +230,7 @@ def transcribe_video(video_id: str) -> dict:
 
     for chunk_meta in manifest_data["chunks"]:
         chunk_file_name = chunk_meta["chunk_file"]
-        raw_chunk_path = os.path.join(CHUNKS_DIR, video_id, chunk_file_name)
+        raw_chunk_path = os.path.join(paths["chunks_dir"], chunk_file_name)
 
         # Target file anchor for the raw API response cache snapshot
         response_cache_name = f"{os.path.splitext(chunk_file_name)[0]}_response.json"
@@ -275,18 +276,18 @@ def transcribe_video(video_id: str) -> dict:
 
 
 def process_chunks_directory():
-    """Scans chunk manifest directories and coordinates consecutive file stream transmissions."""
-    logger.info("Scanning data/chunks for un-transcribed segment blocks...")
+    """Scans data/videos/*/chunks/manifest.json and coordinates stream transmissions."""
+    logger.info("Scanning data/videos for un-transcribed segment blocks...")
 
     # Locate all active manifest files
-    manifests = glob.glob(os.path.join(CHUNKS_DIR, "*", "manifest.json"))
+    manifests = glob.glob(os.path.join(config.VIDEOS_DIR, "*", "chunks", "manifest.json"))
 
     if not manifests:
         logger.warning("No segment manifests discovered. Execute split.py first.")
         return
 
     for manifest_path in manifests:
-        video_id = os.path.basename(os.path.dirname(manifest_path))
+        video_id = os.path.basename(os.path.dirname(os.path.dirname(manifest_path)))
         transcribe_video(video_id)
 
 

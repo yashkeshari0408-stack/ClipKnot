@@ -1,0 +1,26 @@
+{
+  "video_id": "HK0ZkdwrNUM",
+  "total_chunks": 4,
+  "chunks": [
+    {
+      "chunk_file": "chunk_00.flac",
+      "start_offset_sec": 0.0,
+      "file_size_mb": 10.27
+    },
+    {
+      "chunk_file": "chunk_01.flac",
+      "start_offset_sec": 600.0,
+      "file_size_mb": 10.22
+    },
+    {
+      "chunk_file": "chunk_02.flac",
+      "start_offset_sec": 1200.0,
+      "file_size_mb": 10.7
+    },
+    {
+      "chunk_file": "chunk_03.flac",
+      "start_offset_sec": 1800.0,
+      "file_size_mb": 6.76
+    }
+  ]
+}

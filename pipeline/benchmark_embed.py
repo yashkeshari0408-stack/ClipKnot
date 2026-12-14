@@ -1,4 +1,5 @@
 import os
+import sys
 import json
 import time
 import logging
@@ -8,7 +9,8 @@ import psutil
 # Strict monorepo path anchoring
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(SCRIPT_DIR)
-CHUNKS_DIR = os.path.join(PROJECT_ROOT, "data", "chunks")
+sys.path.insert(0, PROJECT_ROOT)
+from shared import config  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("ClipKnot.Benchmark")
@@ -19,7 +21,7 @@ def get_current_ram_gb() -> float:
     return process.memory_info().rss / (1024 ** 3)
 
 def run_embedding_benchmark(video_id: str):
-    semantic_path = os.path.join(CHUNKS_DIR, f"{video_id}_semantic.json")
+    semantic_path = config.video_paths(video_id)["semantic"]
     
     if not os.path.exists(semantic_path):
         logger.error(f"Missing semantic windows for {video_id}. Run chunker.py first.")

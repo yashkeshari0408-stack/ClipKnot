@@ -1,0 +1,31 @@
+{
+  "video_id": "gBsVEtoCPy8",
+  "total_chunks": 5,
+  "chunks": [
+    {
+      "chunk_file": "chunk_00.flac",
+      "start_offset_sec": 0.0,
+      "file_size_mb": 9.65
+    },
+    {
+      "chunk_file": "chunk_01.flac",
+      "start_offset_sec": 600.0,
+      "file_size_mb": 9.32
+    },
+    {
+      "chunk_file": "chunk_02.flac",
+      "start_offset_sec": 1200.0,
+      "file_size_mb": 9.8
+    },
+    {
+      "chunk_file": "chunk_03.flac",
+      "start_offset_sec": 1800.0,
+      "file_size_mb": 10.09
+    },
+    {
+      "chunk_file": "chunk_04.flac",
+      "start_offset_sec": 2400.0,
+      "file_size_mb": 1.04
+    }
+  ]
+}

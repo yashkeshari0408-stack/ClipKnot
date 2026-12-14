@@ -9,13 +9,36 @@ type SearchHit = {
   start_s: number;
   end_s: number;
   text: string;
+  video_id: string | null;
   title: string | null;
   source_url: string | null;
 };
 
+type VideoSearchGroup = {
+  video_id: string;
+  title: string | null;
+  source_url: string | null;
+  top_score: number;
+  hits: SearchHit[];
+};
+
 type SearchResponse = {
   query: string;
+  groups: VideoSearchGroup[];
   hits: SearchHit[];
+};
+
+type VideoMoreResponse = {
+  video_id: string;
+  hits: SearchHit[];
+  has_more: boolean;
+};
+
+type IndexedVideo = {
+  video_id: string;
+  title: string | null;
+  source_url: string | null;
+  chunk_count: number;
 };
 
 // ── Types: mirror the backend's async-ingest schemas (backend/main.py). ──
@@ -66,13 +89,38 @@ function youtubeId(url: string | null): string | null {
   return m ? m[1] : null;
 }
 
+// Highlight matching query words inside transcript snippets without HTML injection.
+function highlightText(text: string, query: string) {
+  const tokens = Array.from(
+    new Set(query.trim().split(/\s+/).filter((t) => t.length >= 2))
+  );
+  if (tokens.length === 0) return text;
+  const escaped = tokens.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const regex = new RegExp(`(${escaped.join("|")})`, "gi");
+  const parts = text.split(regex);
+  return parts.map((part, i) =>
+    i % 2 === 1 ? (
+      <mark key={i} className="rounded bg-yellow-200 px-0.5 text-gray-900">
+        {part}
+      </mark>
+    ) : (
+      part
+    )
+  );
+}
+
 export default function Home() {
   const [apiReady, setApiReady] = useState(false);
   const [query, setQuery] = useState("");
-  const [results, setResults] = useState<SearchHit[]>([]);
+  const [lastQuery, setLastQuery] = useState("");
+  const [groups, setGroups] = useState<VideoSearchGroup[]>([]);
+  const [hasMoreByVideo, setHasMoreByVideo] = useState<Record<string, boolean>>({});
+  const [loadingMoreId, setLoadingMoreId] = useState<string | null>(null);
   const [selected, setSelected] = useState<SearchHit | null>(null);
   const [searching, setSearching] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [videos, setVideos] = useState<IndexedVideo[]>([]);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
   // ── Ingest state (mirrors the async /ingest + /jobs flow). ──
@@ -111,24 +159,86 @@ export default function Home() {
     };
   }, []);
 
-  // ── Behavior 2: search. ──
+  // ── Behavior 1b: load indexed videos list once backend is ready. ──
+  const loadVideos = async () => {
+    try {
+      const res = await fetch(`${API_URL}/videos`);
+      if (res.ok) {
+        const data: IndexedVideo[] = await res.json();
+        setVideos(data);
+      }
+    } catch {
+      // non-fatal
+    }
+  };
+
+  useEffect(() => {
+    if (apiReady) loadVideos();
+  }, [apiReady]);
+
+  // ── Behavior 2: search (grouped by video). ──
   const runSearch = async () => {
-    if (!query.trim()) return;
+    const trimmed = query.trim();
+    if (!trimmed) return;
     setSearching(true);
     setError(null);
     setSelected(null);
+    setLastQuery(trimmed);
     try {
       const res = await fetch(
-        `${API_URL}/search?q=${encodeURIComponent(query)}&top_k=8`
+        `${API_URL}/search?q=${encodeURIComponent(trimmed)}&max_videos=10&per_video_k=4`
       );
       if (!res.ok) throw new Error(`Search failed (${res.status})`);
       const data: SearchResponse = await res.json();
-      setResults(data.hits);
+      const nextGroups = data.groups ?? [];
+      setGroups(nextGroups);
+      // Assume a video with a full initial page (4 hits) may have more matches.
+      const moreMap: Record<string, boolean> = {};
+      for (const g of nextGroups) {
+        moreMap[g.video_id] = g.hits.length >= 4;
+      }
+      setHasMoreByVideo(moreMap);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Search error");
-      setResults([]);
+      setGroups([]);
     } finally {
       setSearching(false);
+    }
+  };
+
+  const loadMoreForVideo = async (videoId: string, currentCount: number) => {
+    if (!lastQuery) return;
+    setLoadingMoreId(videoId);
+    try {
+      const res = await fetch(
+        `${API_URL}/search/video?q=${encodeURIComponent(lastQuery)}&video_id=${encodeURIComponent(videoId)}&offset=${currentCount}&limit=4`
+      );
+      if (!res.ok) return;
+      const data: VideoMoreResponse = await res.json();
+      setGroups((prev) =>
+        prev.map((g) =>
+          g.video_id === videoId ? { ...g, hits: [...g.hits, ...data.hits] } : g
+        )
+      );
+      setHasMoreByVideo((prev) => ({ ...prev, [videoId]: data.has_more }));
+    } finally {
+      setLoadingMoreId(null);
+    }
+  };
+
+  const deleteVideo = async (videoId: string) => {
+    setDeletingId(videoId);
+    try {
+      const res = await fetch(`${API_URL}/videos/${encodeURIComponent(videoId)}`, {
+        method: "DELETE",
+      });
+      if (res.ok) {
+        setVideos((prev) => prev.filter((v) => v.video_id !== videoId));
+        setGroups((prev) => prev.filter((g) => g.video_id !== videoId));
+        if (selected?.video_id === videoId) setSelected(null);
+      }
+    } finally {
+      setDeletingId(null);
     }
   };
 
@@ -192,6 +302,7 @@ export default function Home() {
           setJobError(data.error);
           setJobVideoId(data.video_id);
           if (data.status === "completed" || data.status === "failed") {
+            if (data.status === "completed") loadVideos();
             return; // terminal — stop polling
           }
         }
@@ -281,24 +392,60 @@ export default function Home() {
         </div>
       )}
 
-      {/* Results */}
-      <div className="space-y-2">
-        {results.map((hit, i) => (
-          <button
-            key={i}
-            onClick={() => setSelected(hit)}
-            className="block w-full rounded border border-gray-200 px-3 py-2 text-left hover:bg-gray-50"
+      {/* Grouped Results by Video */}
+      <div className="space-y-6">
+        {groups.map((group) => (
+          <div
+            key={group.video_id}
+            className="rounded border border-gray-200 p-4 bg-white"
           >
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-mono text-gray-500">
-                {formatTime(hit.start_s)}
-              </span>
-              <span className="text-xs text-gray-400">
-                score {hit.score.toFixed(3)}
+            <div className="flex items-start justify-between gap-2 mb-3">
+              <div>
+                <h3 className="text-sm font-semibold text-gray-900">
+                  {group.title ?? group.video_id}
+                </h3>
+                <span className="text-xs font-mono text-gray-400">
+                  {group.video_id} · {group.hits.length}{" "}
+                  {group.hits.length === 1 ? "match" : "matches"}
+                </span>
+              </div>
+              <span className="text-xs text-gray-400 shrink-0">
+                best {group.top_score.toFixed(3)}
               </span>
             </div>
-            <p className="mt-1 text-sm">{hit.text}</p>
-          </button>
+
+            <div className="space-y-2">
+              {group.hits.map((hit, i) => (
+                <button
+                  key={i}
+                  onClick={() => setSelected(hit)}
+                  className="block w-full rounded border border-gray-100 bg-gray-50 px-3 py-2 text-left hover:bg-gray-100"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-mono text-gray-600">
+                      {formatTime(hit.start_s)}
+                    </span>
+                    <span className="text-xs text-gray-400">
+                      score {hit.score.toFixed(3)}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-sm text-gray-800">
+                    {highlightText(hit.text, lastQuery)}
+                  </p>
+                </button>
+              ))}
+            </div>
+
+            {hasMoreByVideo[group.video_id] && (
+              <button
+                onClick={() => loadMoreForVideo(group.video_id, group.hits.length)}
+                disabled={loadingMoreId === group.video_id}
+                className="mt-3 rounded border border-gray-300 px-3 py-1 text-xs text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+              >
+                {loadingMoreId === group.video_id ? "Loading…" : "Load more"}
+              </button>
+            )}
+          </div>
         ))}
       </div>
 
@@ -414,6 +561,51 @@ export default function Home() {
           </div>
         )}
       </section>
+
+      {/* ── Indexed videos management section ── */}
+      {apiReady && (
+        <section className="mt-10 border-t border-gray-200 pt-6">
+          <div className="flex items-center justify-between mb-3">
+            <h2 className="text-lg font-semibold">
+              Indexed videos ({videos.length})
+            </h2>
+            <button
+              onClick={loadVideos}
+              className="rounded border border-gray-300 px-2.5 py-1 text-xs hover:bg-gray-50"
+            >
+              Refresh
+            </button>
+          </div>
+          {videos.length === 0 ? (
+            <p className="text-sm text-gray-500">No videos indexed yet.</p>
+          ) : (
+            <div className="space-y-2">
+              {videos.map((v) => (
+                <div
+                  key={v.video_id}
+                  className="flex items-center justify-between gap-3 rounded border border-gray-200 px-3 py-2 text-sm"
+                >
+                  <div className="min-w-0">
+                    <p className="font-medium truncate">
+                      {v.title ?? v.video_id}
+                    </p>
+                    <p className="text-xs font-mono text-gray-400">
+                      {v.video_id} · {v.chunk_count} chunks
+                    </p>
+                  </div>
+                  <button
+                    onClick={() => deleteVideo(v.video_id)}
+                    disabled={deletingId === v.video_id}
+                    className="shrink-0 rounded border border-red-200 px-2.5 py-1 text-xs text-red-700 hover:bg-red-50 disabled:opacity-50"
+                  >
+                    {deletingId === v.video_id ? "Deleting…" : "Delete"}
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
     </main>
   );
 }

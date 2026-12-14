@@ -1,4 +1,5 @@
 import os
+import sys
 import json
 import logging
 import glob
@@ -6,8 +7,8 @@ import glob
 # Strict monorepo path anchoring
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(SCRIPT_DIR)
-TRANSCRIPTS_DIR = os.path.join(PROJECT_ROOT, "data", "transcripts")
-CHUNKS_DIR = os.path.join(PROJECT_ROOT, "data", "chunks")
+sys.path.insert(0, PROJECT_ROOT)
+from shared import config  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("ClipKnot.Chunker")
@@ -25,8 +26,9 @@ def build_semantic_windows(video_id: str) -> dict:
     Slides over chronologically absolute transcript blocks grouping text elements 
     into dense vector-optimized search contexts with a 1-segment overlap.
     """
-    transcript_path = os.path.join(TRANSCRIPTS_DIR, f"{video_id}.json")
-    output_semantic_path = os.path.join(CHUNKS_DIR, f"{video_id}_semantic.json")
+    paths = config.video_paths(video_id)
+    transcript_path = paths["transcript"]
+    output_semantic_path = paths["semantic"]
 
     if not os.path.exists(transcript_path):
         return {"status": "error", "message": f"Source transcript mapping missing for {video_id}"}
@@ -83,12 +85,10 @@ def build_semantic_windows(video_id: str) -> dict:
     return {"status": "success", "output_path": output_semantic_path}
 
 def scan_and_chunk_transcripts():
-    """Scans for master video transcripts to transform into text windows."""
-    transcript_files = glob.glob(os.path.join(TRANSCRIPTS_DIR, "*.json"))
+    """Scans data/videos/*/transcript.json to transform into semantic windows."""
+    transcript_files = glob.glob(os.path.join(config.VIDEOS_DIR, "*", "transcript.json"))
     for file_path in transcript_files:
-        video_id = os.path.splitext(os.path.basename(file_path))[0]
-        if video_id.startswith("chunk_"):
-            continue
+        video_id = os.path.basename(os.path.dirname(file_path))
         result = build_semantic_windows(video_id)
         print(json.dumps(result, indent=2))
 

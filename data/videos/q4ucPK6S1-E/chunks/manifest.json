@@ -1,0 +1,11 @@
+{
+  "video_id": "q4ucPK6S1-E",
+  "total_chunks": 1,
+  "chunks": [
+    {
+      "chunk_file": "chunk_00.flac",
+      "start_offset_sec": 0.0,
+      "file_size_mb": 9.16
+    }
+  ]
+}

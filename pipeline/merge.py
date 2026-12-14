@@ -1,4 +1,5 @@
 import os
+import sys
 import json
 import logging
 import glob
@@ -6,8 +7,8 @@ import glob
 # Strict monorepo absolute structural path anchoring
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(SCRIPT_DIR)
-CHUNKS_DIR = os.path.join(PROJECT_ROOT, "data", "chunks")
-TRANSCRIPTS_DIR = os.path.join(PROJECT_ROOT, "data", "transcripts")
+sys.path.insert(0, PROJECT_ROOT)
+from shared import config  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("ClipKnot.Merge")
@@ -23,10 +24,10 @@ def merge_video_transcripts(video_id: str) -> dict:
     Parses segment files, applies chronological offset transformations,
     and produces a unified timeline contract tracking document.
     """
-    video_chunk_dir = os.path.join(CHUNKS_DIR, video_id)
-    video_transcript_dir = os.path.join(TRANSCRIPTS_DIR, video_id)
-    manifest_path = os.path.join(video_chunk_dir, "manifest.json")
-    master_output_path = os.path.join(TRANSCRIPTS_DIR, f"{video_id}.json")
+    paths = config.video_paths(video_id)
+    video_transcript_dir = paths["transcripts_dir"]
+    manifest_path = paths["manifest"]
+    master_output_path = paths["transcript"]
 
     if not os.path.exists(manifest_path):
         return {"status": "error", "message": f"Missing chunk manifest file for video {video_id}"}
@@ -111,20 +112,14 @@ def merge_video_transcripts(video_id: str) -> dict:
     return {"status": "success", "output_path": master_output_path}
 
 def scan_and_process_transcripts():
-    """Scans for processed transcript subfolders to coordinate chronological merging."""
-    subfolders = glob.glob(os.path.join(TRANSCRIPTS_DIR, "*"+os.sep))
+    """Scans data/videos/*/transcripts for processed chunk responses to merge."""
+    subfolders = glob.glob(os.path.join(config.VIDEOS_DIR, "*", "transcripts"))
     if not subfolders:
-        # Check for un-nested response targets sitting at base folder layer
-        candidate_dirs = [os.path.basename(os.path.dirname(d)) for d in glob.glob(os.path.join(CHUNKS_DIR, "*", ""))]
-        if not candidate_dirs:
-            logger.warning("No tracking chunk targets discovered inside storage folders.")
-            return
-        subfolders = [os.path.join(TRANSCRIPTS_DIR, d, "") for d in candidate_dirs if os.path.exists(os.path.join(TRANSCRIPTS_DIR, d))]
+        logger.warning("No tracking transcript folders discovered inside data/videos.")
+        return
 
     for folder_path in subfolders:
-        video_id = os.path.basename(os.path.normpath(folder_path))
-        if video_id.startswith("chunk_") or video_id.endswith(".json"):
-            continue
+        video_id = os.path.basename(os.path.dirname(folder_path))
         result = merge_video_transcripts(video_id)
         print(json.dumps(result, indent=2))
 

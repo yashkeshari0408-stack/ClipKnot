@@ -43,6 +43,27 @@ QDRANT_API_KEY = os.getenv("QDRANT_API_KEY")
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(_THIS_DIR)
 QDRANT_PATH = os.path.join(PROJECT_ROOT, "data", "qdrant_storage")
+VIDEOS_DIR = os.path.join(PROJECT_ROOT, "data", "videos")
+
+
+def video_paths(video_id: str) -> dict[str, str]:
+    """Return canonical per-video paths under data/videos/{video_id}/."""
+    root = os.path.join(VIDEOS_DIR, video_id)
+    chunks_dir = os.path.join(root, "chunks")
+    transcripts_dir = os.path.join(root, "transcripts")
+    return {
+        "root": root,
+        "meta": os.path.join(root, "meta.json"),
+        "raw_flac": os.path.join(root, "raw.flac"),
+        "chunks_dir": chunks_dir,
+        "manifest": os.path.join(chunks_dir, "manifest.json"),
+        "transcripts_dir": transcripts_dir,
+        "transcript": os.path.join(root, "transcript.json"),
+        "semantic": os.path.join(root, "semantic.json"),
+    }
+
 
 # --- Search defaults -------------------------------------------------------
 DEFAULT_TOP_K = 5
+DEFAULT_MAX_VIDEOS = 10
+DEFAULT_GROUP_SIZE = 4

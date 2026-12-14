@@ -1,4 +1,5 @@
 import os
+import sys
 import json
 import logging
 import subprocess
@@ -8,13 +9,13 @@ import glob
 # Monorepo absolute structural path anchoring
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(SCRIPT_DIR)
-RAW_DIR = os.path.join(PROJECT_ROOT, "data", "raw")
-CHUNKS_DIR = os.path.join(PROJECT_ROOT, "data", "chunks")
+sys.path.insert(0, PROJECT_ROOT)
+from shared import config  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("ClipKnot.SplitNaive")
 
-os.makedirs(CHUNKS_DIR, exist_ok=True)
+os.makedirs(config.VIDEOS_DIR, exist_ok=True)
 
 def split_flac_naive(video_id: str, input_flac_path: str) -> dict:
     """
@@ -23,8 +24,9 @@ def split_flac_naive(video_id: str, input_flac_path: str) -> dict:
     Generates the manifest mapping absolute timeline offsets to prevent drift bugs.
     """
     start_time = time.time()
-    video_chunk_dir = os.path.join(CHUNKS_DIR, video_id)
-    manifest_path = os.path.join(video_chunk_dir, "manifest.json")
+    paths = config.video_paths(video_id)
+    video_chunk_dir = paths["chunks_dir"]
+    manifest_path = paths["manifest"]
     
     # Idempotency Gate: Skip heavy system sub-processing if manifest exists
     if os.path.exists(manifest_path):
@@ -99,14 +101,14 @@ def split_flac_naive(video_id: str, input_flac_path: str) -> dict:
         return {"status": "error", "message": f"Unexpected error: {str(e)}"}
 
 def process_raw_directory():
-    """Scans raw data folder for existing FLAC assets ready for chunk segmentation."""
-    flac_files = glob.glob(os.path.join(RAW_DIR, "*.flac"))
+    """Scans data/videos/*/raw.flac for existing FLAC assets ready for chunk segmentation."""
+    flac_files = glob.glob(os.path.join(config.VIDEOS_DIR, "*", "raw.flac"))
     if not flac_files:
         logger.warning("No master FLAC assets discovered. Execute ingest.py first.")
         return
 
     for path in flac_files:
-        video_id = os.path.splitext(os.path.basename(path))[0]
+        video_id = os.path.basename(os.path.dirname(path))
         result = split_flac_naive(video_id, path)
         print(json.dumps(result, indent=2))
 

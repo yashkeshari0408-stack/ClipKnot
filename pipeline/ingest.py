@@ -1,4 +1,5 @@
 import os
+import sys
 import json
 import logging
 import time
@@ -11,13 +12,15 @@ import yt_dlp
 # Strict monorepo path anchoring based on script position
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(SCRIPT_DIR)
-RAW_DIR = os.path.join(PROJECT_ROOT, "data", "raw")
+sys.path.insert(0, PROJECT_ROOT)
+from shared import config  # noqa: E402
+
 CSV_PATH = os.path.join(PROJECT_ROOT, "data", "sample", "videos_urls.csv")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("ClipKnot.Ingest")
 
-os.makedirs(RAW_DIR, exist_ok=True)
+os.makedirs(config.VIDEOS_DIR, exist_ok=True)
 
 def extract_youtube_id(url: str) -> Optional[str]:
     """Safely extracts the unique 11-character YouTube video ID."""
@@ -46,8 +49,10 @@ def ingest_and_convert(url: str, language: str = "en") -> dict:
     if not video_id:
         return {"status": "error", "message": f"Invalid or inaccessible URL: {url}"}
     
-    metadata_path = os.path.join(RAW_DIR, f"{video_id}.json")
-    output_flac_path = os.path.join(RAW_DIR, f"{video_id}.flac")
+    paths = config.video_paths(video_id)
+    os.makedirs(paths["root"], exist_ok=True)
+    metadata_path = paths["meta"]
+    output_flac_path = paths["raw_flac"]
     
     # Idempotency Gate: If both the JSON contract and FLAC exist, skip entirely
     if os.path.exists(metadata_path) and os.path.exists(output_flac_path):
@@ -57,7 +62,7 @@ def ingest_and_convert(url: str, language: str = "en") -> dict:
         return {"status": "skipped", "video_id": video_id, "metadata": meta}
 
     # Temporary download path for the raw stream asset
-    temp_download_template = os.path.join(RAW_DIR, f"{video_id}_temp.%(ext)s")
+    temp_download_template = os.path.join(paths["root"], "raw_temp.%(ext)s")
 
     ydl_opts = {
         'format': 'bestaudio/best',

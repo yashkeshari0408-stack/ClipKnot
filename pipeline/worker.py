@@ -32,6 +32,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(SCRIPT_DIR)
 sys.path.insert(0, PROJECT_ROOT)
 
+from shared import config  # noqa: E402
 from shared.db import get_connection, init_db  # noqa: E402
 from pipeline.ingest import ingest_and_convert  # noqa: E402
 from pipeline.split import split_flac_naive  # noqa: E402
@@ -40,7 +41,6 @@ from pipeline.merge import merge_video_transcripts  # noqa: E402
 from pipeline.chunker import build_semantic_windows  # noqa: E402
 from pipeline.index import index_semantic_windows  # noqa: E402
 
-RAW_DIR = os.path.join(PROJECT_ROOT, "data", "raw")
 POLL_INTERVAL_S = 5  # idle sleep between polls when no pending jobs
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -126,7 +126,7 @@ def process_job(job_id, youtube_url, language):
     logger.info("job %s resolved video_id=%s", job_id, video_id)
 
     # 2. transport split (25MB/10-min FLAC segments + manifest)
-    flac_path = os.path.join(RAW_DIR, f"{video_id}.flac")
+    flac_path = config.video_paths(video_id)["raw_flac"]
     _require_ok(split_flac_naive(video_id, flac_path), "split")
 
     # 3. transcribe every chunk (Groq/Sarvam routed by the ingest language tag)

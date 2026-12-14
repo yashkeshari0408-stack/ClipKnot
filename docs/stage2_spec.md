@@ -29,7 +29,8 @@ Chunker retuned + re-validated ✅ · gate built with engine-branching (Groq rea
 
 ## What's next (per Yash's direction)
 1. ✅ Frontend catch-up — wired the Next.js UI (`frontend/app/page.tsx`) to the async `/ingest` + `/jobs/{id}` flow.
-2. Second-video validation — run a genuinely new Hindi debate through the full async pipeline end-to-end via the UI. This is the first real test of: the async worker under real (non-cached) conditions, whether the chunker retune and gate thresholds generalize past n=1, and whether the Urdu-script/special-token cosmetic issue (future_check.md) recurs.
+2. ✅ Grouped search + per-video data layout + video management — `/search` now uses Qdrant `query_points_groups(group_by="video_id")` (with over-fetch fallback) so every matching video appears in its own UI section; pipeline artifacts now live per-video under `data/videos/{video_id}/`; `GET /videos` + `DELETE /videos/{id}` wired into the UI for managing/deleting indexed videos.
+3. Second-video validation — run a genuinely new Hindi debate through the full async pipeline end-to-end via the UI and verify grouped search + delete management on both Yash's and Pranjal's laptops before closing Stage 2 ADRs and merging `mixup` → `developer`.
 
 ## Relevant ADRs
 001 (ASR choice — Sarvam scope narrowed) · 002 (jobs table) · 003 (enhancement — deferred further, trigger tightened) · 004 (Redis) · 005 (editorial agent) · 008 (diarization) · 009 (chunking) · 010 (trust ASR / gate — fully evidence-updated) · 011 (sync→async, fulfilled) · 012 (BGE-M3) · 013 (ASR resilience) · 014 (frontend/backend separation) · 015 (multi-worker deferred) · 016 (Qdrant Cloud) · 017 (async ingest)

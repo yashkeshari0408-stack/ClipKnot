@@ -11,8 +11,6 @@ from sentence_transformers import SentenceTransformer
 # Strict monorepo path anchoring
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(SCRIPT_DIR)
-CHUNKS_DIR = os.path.join(PROJECT_ROOT, "data", "chunks")
-RAW_DIR = os.path.join(PROJECT_ROOT, "data", "raw")
 
 # config.py is the single source of truth for the values that MUST match between
 # indexing and search — COLLECTION_NAME / MODEL_NAME / VECTOR_SIZE / QDRANT_URL +
@@ -61,19 +59,26 @@ def index_semantic_windows(video_id: str | None = None):
             ),
         )
 
+    # Ensure keyword payload index on video_id so query_points_groups works.
+    client.create_payload_index(
+        collection_name=COLLECTION_NAME,
+        field_name="video_id",
+        field_schema=models.PayloadSchemaType.KEYWORD,
+    )
+
     # 2. Scan for generated semantic window JSON structures.
     # Check BEFORE loading the model — the load is ~103s; don't pay it to find nothing.
     if video_id is not None:
         # Single-video path: target exactly one file, don't glob the corpus.
-        one_path = os.path.join(CHUNKS_DIR, f"{video_id}_semantic.json")
+        one_path = config.video_paths(video_id)["semantic"]
         semantic_files = [one_path] if os.path.exists(one_path) else []
         if not semantic_files:
             logger.warning(f"No semantic window file for '{video_id}' at {one_path}. Run chunker.py first.")
             return
     else:
-        semantic_files = glob.glob(os.path.join(CHUNKS_DIR, "*_semantic.json"))
+        semantic_files = glob.glob(os.path.join(config.VIDEOS_DIR, "*", "semantic.json"))
         if not semantic_files:
-            logger.warning("No semantic window files discovered inside data/chunks. Run chunker.py first.")
+            logger.warning("No semantic window files discovered inside data/videos. Run chunker.py first.")
             return
 
     # Load the embedding model ONCE, outside the per-video loop (~103s; never repeat per video).
@@ -83,8 +88,8 @@ def index_semantic_windows(video_id: str | None = None):
     logger.info(f"Model loaded in {round(time.time() - load_start, 2)}s.")
 
     for semantic_path in semantic_files:
-        video_id = os.path.basename(semantic_path).replace("_semantic.json", "")
-        metadata_path = os.path.join(RAW_DIR, f"{video_id}.json")
+        video_id = os.path.basename(os.path.dirname(semantic_path))
+        metadata_path = config.video_paths(video_id)["meta"]
 
         if not os.path.exists(metadata_path):
             logger.warning(f"Core tracking metadata absent for video ID: {video_id}. Skipping.")
