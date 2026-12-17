@@ -1,611 +1,729 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import {
+  type FormEvent,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import { Header, type HealthState, type WorkspaceView } from "../components/Header";
+import { IngestDrawer } from "../components/IngestDrawer";
+import { ResultsWorkspace } from "../components/ResultsWorkspace";
+import { SearchBar, type SearchState } from "../components/SearchBar";
+import { VideoLibrary } from "../components/VideoLibrary";
+import {
+  deleteVideo,
+  getHealth,
+  getJob,
+  getVideos,
+  getYouTubeId,
+  hitKey,
+  ingestVideo,
+  isYouTubeUrl,
+  searchTranscripts,
+  searchVideo,
+} from "../lib/api";
+import type {
+  IndexedVideo,
+  IngestLanguage,
+  SearchHit,
+  TrackedJob,
+  VideoSearchGroup,
+} from "../types/api";
 
-// ── Types: mirror the backend's SearchHit schema (backend/main.py). ──
-// Keeping this in sync with the API is the cross-HTTP "single source of truth".
-type SearchHit = {
-  score: number;
-  start_s: number;
-  end_s: number;
-  text: string;
-  video_id: string | null;
-  title: string | null;
-  source_url: string | null;
-};
+const RECENT_JOBS_KEY = "clipknot.recent-job-ids";
+const JOB_TIMES_KEY = "clipknot.job-start-times";
+const JOB_END_TIMES_KEY = "clipknot.job-end-times";
+const STORAGE_EVENT = "clipknot:storage";
+const EMPTY_IDS: string[] = [];
+const EMPTY_TIMES: Record<string, number> = {};
 
-type VideoSearchGroup = {
-  video_id: string;
-  title: string | null;
-  source_url: string | null;
-  top_score: number;
-  hits: SearchHit[];
-};
+const SAMPLE_QUERIES = [
+  "saffron terrorism",
+  "भारतीय अर्थव्यवस्था की स्थिति",
+  "infrastructure speech",
+];
+const PER_VIDEO_LIMIT = 4;
 
-type SearchResponse = {
-  query: string;
-  groups: VideoSearchGroup[];
-  hits: SearchHit[];
-};
-
-type VideoMoreResponse = {
-  video_id: string;
-  hits: SearchHit[];
-  has_more: boolean;
-};
-
-type IndexedVideo = {
-  video_id: string;
-  title: string | null;
-  source_url: string | null;
-  chunk_count: number;
-};
-
-// ── Types: mirror the backend's async-ingest schemas (backend/main.py). ──
-// IngestResponse == what POST /ingest returns; JobStatusResponse == GET /jobs/{id}.
-type IngestResponse = { job_id: string };
-
-type JobStatusValue = "pending" | "processing" | "completed" | "failed";
-
-type JobStatusResponse = {
-  status: JobStatusValue;
-  error: string | null;
-  video_id: string | null;
-};
-
-// Frontend-only superset: "timeout" is a UI state we set when we stop polling
-// after 10 minutes — the backend never sends it.
-type UiJobStatus = JobStatusValue | "timeout";
-
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
-
-const POLL_INTERVAL_MS = 4000; // GET /jobs cadence (spec: ~3–5s)
-const POLL_TIMEOUT_MS = 10 * 60 * 1000; // give up after 10 min of elapsed time
-
-// Status → badge styling. Record over UiJobStatus so a new status can't be forgotten.
-const STATUS_STYLES: Record<UiJobStatus, string> = {
-  pending: "bg-gray-200 text-gray-700",
-  processing: "bg-blue-100 text-blue-800",
-  completed: "bg-green-100 text-green-800",
-  failed: "bg-red-100 text-red-800",
-  timeout: "bg-amber-100 text-amber-800",
-};
-
-// Format seconds → mm:ss (or h:mm:ss) for display.
-function formatTime(s: number): string {
-  const total = Math.floor(s);
-  const h = Math.floor(total / 3600);
-  const m = Math.floor((total % 3600) / 60);
-  const sec = total % 60;
-  const pad = (n: number) => n.toString().padStart(2, "0");
-  return h > 0 ? `${h}:${pad(m)}:${pad(sec)}` : `${m}:${pad(sec)}`;
+function isTerminalStatus(status: TrackedJob["status"] | undefined): boolean {
+  return status === "completed" || status === "failed" || status === "quota_blocked";
 }
 
-// Extract the YouTube video ID from a watch URL so we can build an embed URL.
-function youtubeId(url: string | null): string | null {
-  if (!url) return null;
-  // handles ...watch?v=ID and youtu.be/ID
-  const m = url.match(/(?:v=|youtu\.be\/)([A-Za-z0-9_-]{11})/);
-  return m ? m[1] : null;
+function subscribeStorage(callback: () => void) {
+  window.addEventListener("storage", callback);
+  window.addEventListener(STORAGE_EVENT, callback);
+  return () => {
+    window.removeEventListener("storage", callback);
+    window.removeEventListener(STORAGE_EVENT, callback);
+  };
 }
 
-// Highlight matching query words inside transcript snippets without HTML injection.
-function highlightText(text: string, query: string) {
-  const tokens = Array.from(
-    new Set(query.trim().split(/\s+/).filter((t) => t.length >= 2))
-  );
-  if (tokens.length === 0) return text;
-  const escaped = tokens.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-  const regex = new RegExp(`(${escaped.join("|")})`, "gi");
-  const parts = text.split(regex);
-  return parts.map((part, i) =>
-    i % 2 === 1 ? (
-      <mark key={i} className="rounded bg-yellow-200 px-0.5 text-gray-900">
-        {part}
-      </mark>
-    ) : (
-      part
-    )
-  );
+let cachedIdsRaw: string | null = null;
+let cachedIdsParsed: string[] = EMPTY_IDS;
+
+function getStoredJobIds(): string[] {
+  try {
+    const raw = localStorage.getItem(RECENT_JOBS_KEY);
+    if (raw === cachedIdsRaw) return cachedIdsParsed;
+    cachedIdsRaw = raw;
+    if (!raw) {
+      cachedIdsParsed = EMPTY_IDS;
+      return cachedIdsParsed;
+    }
+    const parsed = JSON.parse(raw);
+    cachedIdsParsed = Array.isArray(parsed)
+      ? parsed.filter((id): id is string => typeof id === "string").slice(0, 5)
+      : EMPTY_IDS;
+    return cachedIdsParsed;
+  } catch {
+    return EMPTY_IDS;
+  }
+}
+
+let cachedTimesRaw: string | null = null;
+let cachedTimesParsed: Record<string, number> = EMPTY_TIMES;
+
+function getStoredJobTimes(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(JOB_TIMES_KEY);
+    if (raw === cachedTimesRaw) return cachedTimesParsed;
+    cachedTimesRaw = raw;
+    if (!raw) {
+      cachedTimesParsed = EMPTY_TIMES;
+      return cachedTimesParsed;
+    }
+    const parsed = JSON.parse(raw);
+    cachedTimesParsed =
+      parsed && typeof parsed === "object"
+        ? (parsed as Record<string, number>)
+        : EMPTY_TIMES;
+    return cachedTimesParsed;
+  } catch {
+    return EMPTY_TIMES;
+  }
+}
+
+let cachedEndTimesRaw: string | null = null;
+let cachedEndTimesParsed: Record<string, number> = EMPTY_TIMES;
+
+function getStoredJobEndTimes(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(JOB_END_TIMES_KEY);
+    if (raw === cachedEndTimesRaw) return cachedEndTimesParsed;
+    cachedEndTimesRaw = raw;
+    if (!raw) {
+      cachedEndTimesParsed = EMPTY_TIMES;
+      return cachedEndTimesParsed;
+    }
+    const parsed = JSON.parse(raw);
+    cachedEndTimesParsed =
+      parsed && typeof parsed === "object"
+        ? (parsed as Record<string, number>)
+        : EMPTY_TIMES;
+    return cachedEndTimesParsed;
+  } catch {
+    return EMPTY_TIMES;
+  }
+}
+
+function saveStoredJob(
+  jobId: string,
+  currentIds: string[],
+  currentTimes: Record<string, number>,
+  currentEndTimes: Record<string, number>,
+) {
+  const nextIds = [jobId, ...currentIds.filter((id) => id !== jobId)].slice(0, 5);
+  const nextTimes = { ...currentTimes, [jobId]: Date.now() };
+  const nextEndTimes = { ...currentEndTimes };
+  delete nextEndTimes[jobId];
+  try {
+    localStorage.setItem(RECENT_JOBS_KEY, JSON.stringify(nextIds));
+    localStorage.setItem(JOB_TIMES_KEY, JSON.stringify(nextTimes));
+    localStorage.setItem(JOB_END_TIMES_KEY, JSON.stringify(nextEndTimes));
+    window.dispatchEvent(new Event(STORAGE_EVENT));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function markJobEndTimes(finishedIds: string[], currentEndTimes: Record<string, number>) {
+  if (!finishedIds.length) return;
+  let changed = false;
+  const nextEndTimes = { ...currentEndTimes };
+  const now = Date.now();
+  for (const id of finishedIds) {
+    if (nextEndTimes[id] == null) {
+      nextEndTimes[id] = now;
+      changed = true;
+    }
+  }
+  if (!changed) return;
+  try {
+    localStorage.setItem(JOB_END_TIMES_KEY, JSON.stringify(nextEndTimes));
+    window.dispatchEvent(new Event(STORAGE_EVENT));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function removeStoredJobs(
+  missingIds: string[],
+  currentIds: string[],
+  currentTimes: Record<string, number>,
+  currentEndTimes: Record<string, number>,
+) {
+  if (!missingIds.length) return;
+  const drop = new Set(missingIds);
+  const nextIds = currentIds.filter((id) => !drop.has(id));
+  const nextTimes = { ...currentTimes };
+  const nextEndTimes = { ...currentEndTimes };
+  for (const id of missingIds) {
+    delete nextTimes[id];
+    delete nextEndTimes[id];
+  }
+  try {
+    localStorage.setItem(RECENT_JOBS_KEY, JSON.stringify(nextIds));
+    localStorage.setItem(JOB_TIMES_KEY, JSON.stringify(nextTimes));
+    localStorage.setItem(JOB_END_TIMES_KEY, JSON.stringify(nextEndTimes));
+    window.dispatchEvent(new Event(STORAGE_EVENT));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function resetStoredJobTime(jobId: string, currentTimes: Record<string, number>) {
+  const nextTimes = { ...currentTimes, [jobId]: Date.now() };
+  try {
+    localStorage.setItem(JOB_TIMES_KEY, JSON.stringify(nextTimes));
+    window.dispatchEvent(new Event(STORAGE_EVENT));
+  } catch {
+    // ignore storage quota errors
+  }
 }
 
 export default function Home() {
-  const [apiReady, setApiReady] = useState(false);
+  const [activeView, setActiveView] = useState<WorkspaceView>("search");
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [health, setHealth] = useState<HealthState>("loading");
+  const [healthError, setHealthError] = useState("");
+  const [healthRetry, setHealthRetry] = useState(0);
+
   const [query, setQuery] = useState("");
-  const [lastQuery, setLastQuery] = useState("");
+  const [searchedQuery, setSearchedQuery] = useState("");
+  const [searchState, setSearchState] = useState<SearchState>("idle");
+  const [searchError, setSearchError] = useState("");
   const [groups, setGroups] = useState<VideoSearchGroup[]>([]);
   const [hasMoreByVideo, setHasMoreByVideo] = useState<Record<string, boolean>>({});
-  const [loadingMoreId, setLoadingMoreId] = useState<string | null>(null);
-  const [selected, setSelected] = useState<SearchHit | null>(null);
-  const [searching, setSearching] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [videos, setVideos] = useState<IndexedVideo[]>([]);
-  const [deletingId, setDeletingId] = useState<string | null>(null);
-  const searchInputRef = useRef<HTMLInputElement>(null);
+  const [selectedKey, setSelectedKey] = useState("");
+  const [embedSession, setEmbedSession] = useState<{
+    videoId: string;
+    initialStart: number;
+  }>({ videoId: "", initialStart: 0 });
+  const [videoFilter, setVideoFilter] = useState("all");
+  const [loadingVideo, setLoadingVideo] = useState("");
 
-  // ── Ingest state (mirrors the async /ingest + /jobs flow). ──
   const [ingestUrl, setIngestUrl] = useState("");
-  const [ingestLanguage, setIngestLanguage] = useState<"hi" | "en">("hi");
+  const [ingestLanguage, setIngestLanguage] = useState<IngestLanguage>("en");
   const [ingestSubmitting, setIngestSubmitting] = useState(false);
-  const [ingestFormError, setIngestFormError] = useState<string | null>(null);
-  const [jobId, setJobId] = useState<string | null>(null);
-  const [jobStatus, setJobStatus] = useState<UiJobStatus | null>(null);
-  const [jobError, setJobError] = useState<string | null>(null);
-  const [jobVideoId, setJobVideoId] = useState<string | null>(null);
-  const [elapsedS, setElapsedS] = useState(0);
-  // Bumping this restarts a finished poll cycle (used by the timeout "Check again").
-  const [pollNonce, setPollNonce] = useState(0);
-  const pollStartRef = useRef<number | null>(null);
+  const [ingestError, setIngestError] = useState("");
+  const [jobs, setJobs] = useState<Record<string, TrackedJob>>({});
+  const [clock, setClock] = useState(0);
 
-  // ── Behavior 1: poll /health until the backend (and its ~100s model load) is ready. ──
+  const recentJobIds = useSyncExternalStore(
+    subscribeStorage,
+    getStoredJobIds,
+    () => EMPTY_IDS,
+  );
+  const jobTimes = useSyncExternalStore(
+    subscribeStorage,
+    getStoredJobTimes,
+    () => EMPTY_TIMES,
+  );
+  const jobEndTimes = useSyncExternalStore(
+    subscribeStorage,
+    getStoredJobEndTimes,
+    () => EMPTY_TIMES,
+  );
+
+  const [indexedVideos, setIndexedVideos] = useState<IndexedVideo[]>([]);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [libraryError, setLibraryError] = useState("");
+
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const completedRefreshedRef = useRef<Set<string>>(new Set());
+
+  const ready = health === "ok";
+  const activeJob = recentJobIds.length ? jobs[recentJobIds[0]] : undefined;
+  const ingestBusy =
+    activeJob?.status === "pending" || activeJob?.status === "processing";
+
+  const activeJobKey = recentJobIds
+    .filter((id) => !isTerminalStatus(jobs[id]?.status))
+    .join(",");
+
   useEffect(() => {
-    let cancelled = false;
-    const poll = async () => {
-      try {
-        const res = await fetch(`${API_URL}/health`);
-        const data = await res.json();
-        if (!cancelled && data.status === "ok") {
-          setApiReady(true);
-          return; // stop polling once ready
-        }
-      } catch {
-        // backend not up yet — keep polling
-      }
-      if (!cancelled) setTimeout(poll, 3000);
-    };
-    poll();
+    if (!activeJobKey) return;
+    const initial = window.setTimeout(() => setClock(Date.now()), 0);
+    const timer = window.setInterval(() => setClock(Date.now()), 1000);
     return () => {
-      cancelled = true;
+      window.clearTimeout(initial);
+      window.clearInterval(timer);
     };
+  }, [activeJobKey]);
+
+  // Poll /health until ready (and recover if backend was temporarily unreachable).
+  useEffect(() => {
+    let disposed = false;
+    let controller: AbortController | undefined;
+    let timerId: number | undefined;
+
+    const check = async () => {
+      controller?.abort();
+      controller = new AbortController();
+      try {
+        const response = await getHealth(controller.signal);
+        if (disposed) return;
+        if (response.status === "ok") {
+          setHealth("ok");
+          setHealthError("");
+          return;
+        }
+        setHealth("loading");
+        setHealthError("");
+      } catch (err) {
+        if (disposed || (err instanceof DOMException && err.name === "AbortError")) {
+          return;
+        }
+        setHealth("error");
+        setHealthError(
+          err instanceof Error
+            ? err.message
+            : "Backend or vector store is unreachable.",
+        );
+      }
+      if (!disposed) {
+        timerId = window.setTimeout(check, 4000);
+      }
+    };
+
+    void check();
+    return () => {
+      disposed = true;
+      controller?.abort();
+      if (timerId !== undefined) window.clearTimeout(timerId);
+    };
+  }, [healthRetry]);
+
+  const refreshVideos = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const response = await getVideos(signal);
+      setIndexedVideos(response);
+      setLibraryError("");
+    } catch {
+      // Non-fatal if /videos is temporarily unavailable or aborted.
+    }
   }, []);
 
-  // ── Behavior 1b: load indexed videos list once backend is ready. ──
-  const loadVideos = async () => {
-    try {
-      const res = await fetch(`${API_URL}/videos`);
-      if (res.ok) {
-        const data: IndexedVideo[] = await res.json();
-        setVideos(data);
-      }
-    } catch {
-      // non-fatal
-    }
-  };
-
   useEffect(() => {
-    if (apiReady) loadVideos();
-  }, [apiReady]);
-
-  // ── Behavior 2: search (grouped by video). ──
-  const runSearch = async () => {
-    const trimmed = query.trim();
-    if (!trimmed) return;
-    setSearching(true);
-    setError(null);
-    setSelected(null);
-    setLastQuery(trimmed);
-    try {
-      const res = await fetch(
-        `${API_URL}/search?q=${encodeURIComponent(trimmed)}&max_videos=10&per_video_k=4`
-      );
-      if (!res.ok) throw new Error(`Search failed (${res.status})`);
-      const data: SearchResponse = await res.json();
-      const nextGroups = data.groups ?? [];
-      setGroups(nextGroups);
-      // Assume a video with a full initial page (4 hits) may have more matches.
-      const moreMap: Record<string, boolean> = {};
-      for (const g of nextGroups) {
-        moreMap[g.video_id] = g.hits.length >= 4;
-      }
-      setHasMoreByVideo(moreMap);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Search error");
-      setGroups([]);
-    } finally {
-      setSearching(false);
-    }
-  };
-
-  const loadMoreForVideo = async (videoId: string, currentCount: number) => {
-    if (!lastQuery) return;
-    setLoadingMoreId(videoId);
-    try {
-      const res = await fetch(
-        `${API_URL}/search/video?q=${encodeURIComponent(lastQuery)}&video_id=${encodeURIComponent(videoId)}&offset=${currentCount}&limit=4`
-      );
-      if (!res.ok) return;
-      const data: VideoMoreResponse = await res.json();
-      setGroups((prev) =>
-        prev.map((g) =>
-          g.video_id === videoId ? { ...g, hits: [...g.hits, ...data.hits] } : g
-        )
-      );
-      setHasMoreByVideo((prev) => ({ ...prev, [videoId]: data.has_more }));
-    } finally {
-      setLoadingMoreId(null);
-    }
-  };
-
-  const deleteVideo = async (videoId: string) => {
-    setDeletingId(videoId);
-    try {
-      const res = await fetch(`${API_URL}/videos/${encodeURIComponent(videoId)}`, {
-        method: "DELETE",
+    if (!ready) return;
+    let disposed = false;
+    const controller = new AbortController();
+    void getVideos(controller.signal)
+      .then((response) => {
+        if (!disposed) {
+          setIndexedVideos(response);
+          setLibraryError("");
+        }
+      })
+      .catch(() => {
+        // Non-fatal if /videos is temporarily unavailable or aborted.
       });
-      if (res.ok) {
-        setVideos((prev) => prev.filter((v) => v.video_id !== videoId));
-        setGroups((prev) => prev.filter((g) => g.video_id !== videoId));
-        if (selected?.video_id === videoId) setSelected(null);
+    return () => {
+      disposed = true;
+      controller.abort();
+    };
+  }, [ready]);
+
+  // Poll only non-terminal recent jobs while backend is ready.
+  useEffect(() => {
+    if (!ready || !activeJobKey) return;
+    const targets = activeJobKey.split(",");
+    let disposed = false;
+    let controller: AbortController | undefined;
+
+    const poll = async () => {
+      controller?.abort();
+      controller = new AbortController();
+      const updates = await Promise.allSettled(
+        targets.map((id) => getJob(id, controller?.signal)),
+      );
+      if (disposed) return;
+
+      let shouldRefreshLibrary = false;
+      const newlyFinished: string[] = [];
+      const missingIds: string[] = [];
+      const resolvedUpdates: Array<{ id: string; value: TrackedJob }> = [];
+
+      updates.forEach((result, idx) => {
+        const id = targets[idx];
+        if (result.status !== "fulfilled") {
+          if (
+            result.reason instanceof Error &&
+            result.reason.message === "job not found"
+          ) {
+            missingIds.push(id);
+          }
+          return;
+        }
+        resolvedUpdates.push({ id, value: { job_id: id, ...result.value } });
+        if (isTerminalStatus(result.value.status)) {
+          newlyFinished.push(id);
+        }
+        if (
+          result.value.status === "completed" &&
+          !completedRefreshedRef.current.has(id)
+        ) {
+          completedRefreshedRef.current.add(id);
+          shouldRefreshLibrary = true;
+        }
+      });
+
+      if (resolvedUpdates.length) {
+        setJobs((current) => {
+          const next = { ...current };
+          for (const item of resolvedUpdates) {
+            next[item.id] = item.value;
+          }
+          return next;
+        });
       }
-    } finally {
-      setDeletingId(null);
+      if (newlyFinished.length) {
+        markJobEndTimes(newlyFinished, getStoredJobEndTimes());
+      }
+      if (missingIds.length) {
+        removeStoredJobs(
+          missingIds,
+          getStoredJobIds(),
+          getStoredJobTimes(),
+          getStoredJobEndTimes(),
+        );
+      }
+      if (shouldRefreshLibrary) {
+        void refreshVideos();
+      }
+    };
+
+    void poll();
+    const timer = window.setInterval(poll, 4000);
+    return () => {
+      disposed = true;
+      controller?.abort();
+      window.clearInterval(timer);
+    };
+  }, [ready, activeJobKey, refreshVideos]);
+
+  const visibleGroups =
+    videoFilter === "all"
+      ? groups
+      : groups.filter((group) => group.video_id === videoFilter);
+  const visibleHits: SearchHit[] = visibleGroups.flatMap((group) => group.hits);
+  const selected =
+    visibleHits.find((hit) => hitKey(hit) === selectedKey) ?? visibleHits[0];
+
+  const selectHit = useCallback((hit: SearchHit | undefined) => {
+    if (!hit) {
+      setSelectedKey("");
+      return;
     }
-  };
+    setSelectedKey(hitKey(hit));
+    const vid = getYouTubeId(hit);
+    const startSec = Math.max(0, Math.floor(hit.start_s));
+    setEmbedSession((current) =>
+      current.videoId === vid ? current : { videoId: vid, initialStart: startSec },
+    );
+  }, []);
 
-  // ── Behavior 3: clicking a hit selects it → video panel seeks to start_s. ──
-  const vid = selected ? youtubeId(selected.source_url) : null;
+  const runSearch = useCallback(
+    async (searchQuery: string, preserveFilter = true) => {
+      const trimmed = searchQuery.trim();
+      if (!trimmed || !ready) return;
+      setSearchState("searching");
+      setSearchError("");
+      try {
+        const response = await searchTranscripts(trimmed, 10, PER_VIDEO_LIMIT);
+        const nextGroups = response.groups ?? [];
+        setGroups(nextGroups);
+        setSearchedQuery(trimmed);
+        if (!preserveFilter) {
+          setVideoFilter("all");
+        }
+        setSearchState("success");
 
-  // ── Behavior 4: submit an ingest job. POST /ingest returns {job_id} at once;
-  //    setting jobId kicks off the polling effect below. ──
-  const submitIngest = async () => {
-    const url = ingestUrl.trim();
-    if (!url) return;
+        const moreMap: Record<string, boolean> = {};
+        for (const group of nextGroups) {
+          moreMap[group.video_id] = group.hits.length >= PER_VIDEO_LIMIT;
+        }
+        setHasMoreByVideo(moreMap);
+
+        const activeGroups =
+          preserveFilter && videoFilter !== "all"
+            ? nextGroups.filter((g) => g.video_id === videoFilter)
+            : nextGroups;
+        const firstHit = activeGroups[0]?.hits[0] ?? nextGroups[0]?.hits[0];
+        selectHit(firstHit);
+      } catch (err) {
+        setSearchState("error");
+        setSearchError(
+          err instanceof Error ? err.message : "Search is temporarily unavailable.",
+        );
+      }
+    },
+    [ready, selectHit, videoFilter],
+  );
+
+  function handleSearch(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    void runSearch(query, true);
+  }
+
+  function handleVideoFilterChange(nextFilter: string) {
+    setVideoFilter(nextFilter);
+    const nextGroups =
+      nextFilter === "all"
+        ? groups
+        : groups.filter((group) => group.video_id === nextFilter);
+    const nextHits = nextGroups.flatMap((g) => g.hits);
+    if (!nextHits.some((h) => hitKey(h) === selectedKey)) {
+      selectHit(nextHits[0]);
+    }
+  }
+
+  function handleSearchSpecificVideo(videoId: string) {
+    setDrawerOpen(false);
+    setActiveView("search");
+    handleVideoFilterChange(videoId);
+    window.requestAnimationFrame(() => {
+      searchInputRef.current?.focus();
+    });
+  }
+
+  async function handleIngest(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setIngestError("");
+    const trimmedUrl = ingestUrl.trim();
+    if (!isYouTubeUrl(trimmedUrl)) {
+      setIngestError("Enter a valid youtube.com or youtu.be video URL.");
+      return;
+    }
+
     setIngestSubmitting(true);
-    setIngestFormError(null);
-    // Reset any prior job's display before starting a new one.
-    setJobId(null);
-    setJobStatus(null);
-    setJobError(null);
-    setJobVideoId(null);
-    setElapsedS(0);
     try {
-      const res = await fetch(`${API_URL}/ingest`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ youtube_url: url, language: ingestLanguage }),
-      });
-      if (!res.ok) throw new Error(`Ingest failed (${res.status})`);
-      const data: IngestResponse = await res.json();
-      setJobStatus("pending"); // optimistic until the first poll returns
-      setJobId(data.job_id); // triggers the polling effect
-    } catch (e) {
-      setIngestFormError(e instanceof Error ? e.message : "Ingest error");
+      const response = await ingestVideo(trimmedUrl, ingestLanguage);
+      const pendingJob: TrackedJob = {
+        job_id: response.job_id,
+        status: "pending",
+        video_id: null,
+        error: null,
+      };
+      setJobs((current) => ({ ...current, [response.job_id]: pendingJob }));
+      saveStoredJob(response.job_id, recentJobIds, jobTimes, jobEndTimes);
+      setIngestUrl("");
+    } catch (err) {
+      setIngestError(
+        err instanceof Error ? err.message : "Could not start ingestion.",
+      );
     } finally {
       setIngestSubmitting(false);
     }
-  };
+  }
 
-  // ── Behavior 5: poll GET /jobs/{jobId} every ~4s until terminal or 10-min timeout.
-  //    Mirrors the /health recursive-setTimeout pattern with a cancelled flag so a
-  //    new job (or unmount) cleanly stops the previous loop. ──
-  useEffect(() => {
-    if (!jobId) return;
-    let cancelled = false;
-    // Ref mutation (not setState) — safe in an effect body. elapsedS is reset to 0 by
-    // the handlers that (re)start polling (submitIngest / "Check again"), and the 1s
-    // ticker below recomputes it from this ref, so no setState is needed here.
-    pollStartRef.current = Date.now();
-
-    const poll = async () => {
-      if (cancelled) return;
-      const elapsed = Date.now() - (pollStartRef.current ?? Date.now());
-      if (elapsed >= POLL_TIMEOUT_MS) {
-        setJobStatus("timeout"); // stop polling; user can "Check again"
-        return;
-      }
-      try {
-        const res = await fetch(`${API_URL}/jobs/${jobId}`);
-        if (res.ok) {
-          const data: JobStatusResponse = await res.json();
-          if (cancelled) return;
-          setJobStatus(data.status);
-          setJobError(data.error);
-          setJobVideoId(data.video_id);
-          if (data.status === "completed" || data.status === "failed") {
-            if (data.status === "completed") loadVideos();
-            return; // terminal — stop polling
-          }
+  function handleRecheckJob(id: string) {
+    resetStoredJobTime(id, jobTimes);
+    void getJob(id)
+      .then((update) => {
+        setJobs((current) => ({ ...current, [id]: { job_id: id, ...update } }));
+        if (isTerminalStatus(update.status)) {
+          markJobEndTimes([id], getStoredJobEndTimes());
         }
-        // transient non-OK response → fall through and keep polling
-      } catch {
-        // network blip — keep polling
-      }
-      if (!cancelled) setTimeout(poll, POLL_INTERVAL_MS);
-    };
+        if (update.status === "completed") void refreshVideos();
+      })
+      .catch((err) => {
+        if (err instanceof Error && err.message === "job not found") {
+          removeStoredJobs(
+            [id],
+            getStoredJobIds(),
+            getStoredJobTimes(),
+            getStoredJobEndTimes(),
+          );
+        }
+      });
+  }
 
-    poll();
-    return () => {
-      cancelled = true;
-    };
-  }, [jobId, pollNonce]);
-
-  // ── Behavior 6: a 1s ticker so the elapsed clock moves smoothly between polls,
-  //    giving a live "actively working, not stuck" signal. Stops at terminal states. ──
-  useEffect(() => {
-    if (!jobId) return;
-    if (jobStatus === "completed" || jobStatus === "failed" || jobStatus === "timeout") {
-      return;
+  async function handleLoadMore(videoId: string, offset: number) {
+    if (loadingVideo === videoId) return;
+    const activeQuery = searchedQuery || query.trim();
+    if (!activeQuery) return;
+    setLoadingVideo(videoId);
+    try {
+      const response = await searchVideo(
+        videoId,
+        activeQuery,
+        offset,
+        PER_VIDEO_LIMIT,
+      );
+      setGroups((current) =>
+        current.map((group) => {
+          if (group.video_id !== videoId) return group;
+          const existing = new Set(group.hits.map(hitKey));
+          const merged = [
+            ...group.hits,
+            ...response.hits.filter((hit) => !existing.has(hitKey(hit))),
+          ];
+          return { ...group, hits: merged };
+        }),
+      );
+      setHasMoreByVideo((current) => ({ ...current, [videoId]: response.has_more }));
+    } catch (err) {
+      setSearchError(
+        err instanceof Error ? err.message : "Could not load more moments.",
+      );
+    } finally {
+      setLoadingVideo("");
     }
-    const id = setInterval(() => {
-      if (pollStartRef.current != null) {
-        setElapsedS(Math.floor((Date.now() - pollStartRef.current) / 1000));
-      }
-    }, 1000);
-    return () => clearInterval(id);
-  }, [jobId, jobStatus, pollNonce]);
+  }
 
-  const goToSearch = () => {
-    searchInputRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
-    searchInputRef.current?.focus();
-  };
+  async function handleDeleteVideo(videoId: string): Promise<boolean> {
+    setDeletingId(videoId);
+    setLibraryError("");
+    try {
+      await deleteVideo(videoId);
+      setIndexedVideos((current) =>
+        current.filter((video) => video.video_id !== videoId),
+      );
+      setGroups((current) => current.filter((group) => group.video_id !== videoId));
+      if (selected?.video_id === videoId) {
+        selectHit(undefined);
+      }
+      if (videoFilter === videoId) {
+        setVideoFilter("all");
+      }
+      return true;
+    } catch (err) {
+      setLibraryError(
+        err instanceof Error ? err.message : "Could not remove this video.",
+      );
+      return false;
+    } finally {
+      setDeletingId(null);
+    }
+  }
+
+  const embedInitialStart =
+    selected && getYouTubeId(selected) === embedSession.videoId
+      ? embedSession.initialStart
+      : selected
+        ? Math.max(0, Math.floor(selected.start_s))
+        : 0;
 
   return (
-    <main className="mx-auto max-w-3xl px-4 py-8">
-      <h1 className="text-2xl font-bold mb-1">ClipKnot</h1>
-      <p className="text-sm text-gray-500 mb-6">
-        Search broadcast transcripts — Hindi, English, or Hinglish.
-      </p>
+    <div className="app-shell">
+      <Header
+        health={health}
+        healthError={healthError}
+        activeView={activeView}
+        videoCount={indexedVideos.length}
+        drawerOpen={drawerOpen}
+        onSelectView={setActiveView}
+        onToggleDrawer={() => setDrawerOpen((value) => !value)}
+        onRetryHealth={() => {
+          setHealth("loading");
+          setHealthError("");
+          setHealthRetry((value) => value + 1);
+        }}
+      />
 
-      {/* Warming-up state while the backend loads */}
-      {!apiReady && (
-        <div className="mb-4 rounded bg-yellow-50 px-3 py-2 text-sm text-yellow-800">
-          Warming up the search engine… (the model takes a moment to load)
-        </div>
-      )}
+      <IngestDrawer
+        open={drawerOpen}
+        ready={ready}
+        ingestUrl={ingestUrl}
+        ingestLanguage={ingestLanguage}
+        ingestError={ingestError}
+        ingestSubmitting={ingestSubmitting}
+        ingestBusy={ingestBusy}
+        recentJobIds={recentJobIds}
+        jobs={jobs}
+        jobTimes={jobTimes}
+        jobEndTimes={jobEndTimes}
+        clock={clock}
+        onUrlChange={setIngestUrl}
+        onLanguageChange={setIngestLanguage}
+        onSubmit={handleIngest}
+        onTestVideo={handleSearchSpecificVideo}
+        onRecheckJob={handleRecheckJob}
+        onClose={() => setDrawerOpen(false)}
+      />
 
-      {/* Search box */} 
-      <div className="flex gap-2 mb-6">
-        <input
-          ref={searchInputRef}
-          className="flex-1 rounded border border-gray-300 px-3 py-2 disabled:bg-gray-100"
-          placeholder="e.g. बीजेपी पर प्रतिबंध  /  saffron terrorism"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && runSearch()}
-          disabled={!apiReady}
-        />
-        <button
-          className="rounded bg-black px-4 py-2 text-white disabled:bg-gray-400"
-          onClick={runSearch}
-          disabled={!apiReady || searching}
-        >
-          {searching ? "…" : "Search"}
-        </button>
-      </div>
+      <main>
+        {activeView === "search" ? (
+          <>
+            <SearchBar
+              ready={ready}
+              query={query}
+              searchState={searchState}
+              searchError={searchError}
+              videoFilter={videoFilter}
+              groups={groups}
+              indexedVideos={indexedVideos}
+              samples={SAMPLE_QUERIES}
+              inputRef={searchInputRef}
+              onQueryChange={setQuery}
+              onClearQuery={() => {
+                setQuery("");
+                searchInputRef.current?.focus();
+              }}
+              onVideoFilterChange={handleVideoFilterChange}
+              onSubmit={handleSearch}
+              onSelectSample={(sample) => {
+                setQuery(sample);
+                void runSearch(sample, true);
+              }}
+            />
 
-      {error && <p className="mb-4 text-sm text-red-600">{error}</p>}
-
-      {/* Video panel (appears when a hit is selected) */}
-      {selected && vid && (
-        <div className="mb-6">
-          <iframe
-            className="w-full aspect-video rounded"
-            src={`https://www.youtube.com/embed/${vid}?start=${Math.floor(
-              selected.start_s
-            )}&autoplay=1`}
-            allow="autoplay; encrypted-media"
-            allowFullScreen
+            <ResultsWorkspace
+              searchState={searchState}
+              searchedQuery={searchedQuery}
+              groups={groups}
+              visibleGroups={visibleGroups}
+              visibleHits={visibleHits}
+              selected={selected}
+              embedInitialStart={embedInitialStart}
+              hasMoreByVideo={hasMoreByVideo}
+              loadingVideo={loadingVideo}
+              onSelectHit={selectHit}
+              onLoadMore={handleLoadMore}
+              onClearFilter={() => handleVideoFilterChange("all")}
+            />
+          </>
+        ) : (
+          <VideoLibrary
+            ready={ready}
+            videos={indexedVideos}
+            deletingId={deletingId}
+            libraryError={libraryError}
+            onRefresh={() => void refreshVideos()}
+            onDelete={handleDeleteVideo}
+            onSearchVideo={handleSearchSpecificVideo}
+            onOpenIngest={() => setDrawerOpen(true)}
           />
-          <p className="mt-1 text-xs text-gray-500">
-            Jumped to {formatTime(selected.start_s)}
-          </p>
-        </div>
-      )}
-
-      {/* Grouped Results by Video */}
-      <div className="space-y-6">
-        {groups.map((group) => (
-          <div
-            key={group.video_id}
-            className="rounded border border-gray-200 p-4 bg-white"
-          >
-            <div className="flex items-start justify-between gap-2 mb-3">
-              <div>
-                <h3 className="text-sm font-semibold text-gray-900">
-                  {group.title ?? group.video_id}
-                </h3>
-                <span className="text-xs font-mono text-gray-400">
-                  {group.video_id} · {group.hits.length}{" "}
-                  {group.hits.length === 1 ? "match" : "matches"}
-                </span>
-              </div>
-              <span className="text-xs text-gray-400 shrink-0">
-                best {group.top_score.toFixed(3)}
-              </span>
-            </div>
-
-            <div className="space-y-2">
-              {group.hits.map((hit, i) => (
-                <button
-                  key={i}
-                  onClick={() => setSelected(hit)}
-                  className="block w-full rounded border border-gray-100 bg-gray-50 px-3 py-2 text-left hover:bg-gray-100"
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-mono text-gray-600">
-                      {formatTime(hit.start_s)}
-                    </span>
-                    <span className="text-xs text-gray-400">
-                      score {hit.score.toFixed(3)}
-                    </span>
-                  </div>
-                  <p className="mt-1 text-sm text-gray-800">
-                    {highlightText(hit.text, lastQuery)}
-                  </p>
-                </button>
-              ))}
-            </div>
-
-            {hasMoreByVideo[group.video_id] && (
-              <button
-                onClick={() => loadMoreForVideo(group.video_id, group.hits.length)}
-                disabled={loadingMoreId === group.video_id}
-                className="mt-3 rounded border border-gray-300 px-3 py-1 text-xs text-gray-700 hover:bg-gray-50 disabled:opacity-50"
-              >
-                {loadingMoreId === group.video_id ? "Loading…" : "Load more"}
-              </button>
-            )}
-          </div>
-        ))}
-      </div>
-
-      {/* ── Ingest section: add a new video to the searchable index (async). ── */}
-      <section className="mt-10 border-t border-gray-200 pt-6">
-        <h2 className="text-lg font-semibold mb-1">Ingest a new video</h2>
-        <p className="text-sm text-gray-500 mb-4">
-          Add a public YouTube video to the index. This runs asynchronously
-          (download → transcribe → index) and can take several minutes.
-        </p>
-
-        <div className="flex flex-col gap-2 sm:flex-row">
-          <input
-            className="flex-1 rounded border border-gray-300 px-3 py-2 disabled:bg-gray-100"
-            placeholder="https://www.youtube.com/watch?v=…"
-            value={ingestUrl}
-            onChange={(e) => setIngestUrl(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && submitIngest()}
-            disabled={!apiReady || ingestSubmitting}
-          />
-          <select
-            className="rounded border border-gray-300 px-3 py-2 disabled:bg-gray-100"
-            value={ingestLanguage}
-            onChange={(e) => setIngestLanguage(e.target.value as "hi" | "en")}
-            disabled={!apiReady || ingestSubmitting}
-            aria-label="Transcription language"
-          >
-            <option value="hi">Hindi (hi)</option>
-            <option value="en">English (en)</option>
-          </select>
-          <button
-            className="rounded bg-black px-4 py-2 text-white disabled:bg-gray-400"
-            onClick={submitIngest}
-            disabled={!apiReady || ingestSubmitting || !ingestUrl.trim()}
-          >
-            {ingestSubmitting ? "…" : "Ingest"}
-          </button>
-        </div>
-
-        {ingestFormError && (
-          <p className="mt-2 text-sm text-red-600">{ingestFormError}</p>
         )}
+      </main>
 
-        {/* Job status card — shows the live status value, not just a spinner. */}
-        {jobId && (
-          <div className="mt-4 rounded border border-gray-200 bg-gray-50 p-3 text-sm">
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-mono text-xs text-gray-500 truncate">
-                job {jobId}
-              </span>
-              {jobStatus && (
-                <span
-                  className={`rounded px-2 py-0.5 text-xs font-medium ${STATUS_STYLES[jobStatus]}`}
-                >
-                  {jobStatus}
-                </span>
-              )}
-            </div>
-
-            {(jobStatus === "pending" || jobStatus === "processing") && (
-              <p className="mt-2 text-gray-600">
-                Working —{" "}
-                <span className="font-mono">{formatTime(elapsedS)}</span> elapsed.
-                Status refreshes every {POLL_INTERVAL_MS / 1000}s; leave this open.
-              </p>
-            )}
-
-            {jobStatus === "completed" && (
-              <div className="mt-2 text-green-800">
-                <p>
-                  ✓ Indexed
-                  {jobVideoId ? (
-                    <>
-                      {" "}
-                      as <span className="font-mono">{jobVideoId}</span>
-                    </>
-                  ) : null}
-                  . It&apos;s searchable now.
-                </p>
-                <button
-                  onClick={goToSearch}
-                  className="mt-2 rounded bg-black px-3 py-1.5 text-xs text-white"
-                >
-                  Search it now
-                </button>
-              </div>
-            )}
-
-            {jobStatus === "failed" && (
-              <p className="mt-2 text-red-700">
-                ✗ Failed: {jobError ?? "unknown error"}
-              </p>
-            )}
-
-            {jobStatus === "timeout" && (
-              <div className="mt-2 text-amber-800">
-                <p>
-                  Still processing after 10 minutes — check back later. The job
-                  keeps running on the server.
-                </p>
-                <button
-                  onClick={() => {
-                    setElapsedS(0);
-                    setJobStatus("processing");
-                    setPollNonce((n) => n + 1); // restart the poll loop
-                  }}
-                  className="mt-2 rounded border border-amber-300 px-3 py-1.5 text-xs"
-                >
-                  Check again
-                </button>
-              </div>
-            )}
-          </div>
-        )}
-      </section>
-
-      {/* ── Indexed videos management section ── */}
-      {apiReady && (
-        <section className="mt-10 border-t border-gray-200 pt-6">
-          <div className="flex items-center justify-between mb-3">
-            <h2 className="text-lg font-semibold">
-              Indexed videos ({videos.length})
-            </h2>
-            <button
-              onClick={loadVideos}
-              className="rounded border border-gray-300 px-2.5 py-1 text-xs hover:bg-gray-50"
-            >
-              Refresh
-            </button>
-          </div>
-          {videos.length === 0 ? (
-            <p className="text-sm text-gray-500">No videos indexed yet.</p>
-          ) : (
-            <div className="space-y-2">
-              {videos.map((v) => (
-                <div
-                  key={v.video_id}
-                  className="flex items-center justify-between gap-3 rounded border border-gray-200 px-3 py-2 text-sm"
-                >
-                  <div className="min-w-0">
-                    <p className="font-medium truncate">
-                      {v.title ?? v.video_id}
-                    </p>
-                    <p className="text-xs font-mono text-gray-400">
-                      {v.video_id} · {v.chunk_count} chunks
-                    </p>
-                  </div>
-                  <button
-                    onClick={() => deleteVideo(v.video_id)}
-                    disabled={deletingId === v.video_id}
-                    className="shrink-0 rounded border border-red-200 px-2.5 py-1 text-xs text-red-700 hover:bg-red-50 disabled:opacity-50"
-                  >
-                    {deletingId === v.video_id ? "Deleting…" : "Delete"}
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
-      )}
-    </main>
+      <footer>
+        <span>ClipKnot</span>
+        <span>Multilingual Newsroom Archive</span>
+      </footer>
+    </div>
   );
 }

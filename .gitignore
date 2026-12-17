@@ -9,6 +9,7 @@ data/raw/
 data/chunks/
 data/transcripts/
 data/qdrant_storage/
+data/videos
 *.log
 frontend/.env.local
 docs/Progress.md
