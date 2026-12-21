@@ -211,6 +211,7 @@ export default function Home() {
   const [healthRetry, setHealthRetry] = useState(0);
 
   const [query, setQuery] = useState("");
+  const [aiFilter, setAiFilter] = useState(false);
   const [searchedQuery, setSearchedQuery] = useState("");
   const [searchState, setSearchState] = useState<SearchState>("idle");
   const [searchError, setSearchError] = useState("");
@@ -452,7 +453,7 @@ export default function Home() {
       setSearchState("searching");
       setSearchError("");
       try {
-        const response = await searchTranscripts(trimmed, 10, PER_VIDEO_LIMIT);
+        const response = await searchTranscripts(trimmed, 10, PER_VIDEO_LIMIT, aiFilter);
         const nextGroups = response.groups ?? [];
         setGroups(nextGroups);
         setSearchedQuery(trimmed);
@@ -674,6 +675,7 @@ export default function Home() {
               searchState={searchState}
               searchError={searchError}
               videoFilter={videoFilter}
+              aiFilter={aiFilter}
               groups={groups}
               indexedVideos={indexedVideos}
               samples={SAMPLE_QUERIES}
@@ -684,6 +686,7 @@ export default function Home() {
                 searchInputRef.current?.focus();
               }}
               onVideoFilterChange={handleVideoFilterChange}
+              onAiFilterChange={setAiFilter}
               onSubmit={handleSearch}
               onSelectSample={(sample) => {
                 setQuery(sample);

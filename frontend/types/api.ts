@@ -44,6 +44,7 @@ export type SearchHit = {
   video_id: string | null;
   title: string | null;
   source_url: string | null;
+  ai_reason?: string | null;
 };
 
 export type VideoSearchGroup = {

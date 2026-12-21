@@ -48,7 +48,9 @@ os.makedirs(config.VIDEOS_DIR, exist_ok=True)
 client = Groq(timeout=300.0, max_retries=0)
 
 
-def transcribe_chunk_with_backoff(chunk_file_path: str, max_retries: int = 5) -> dict:
+def transcribe_chunk_with_backoff(
+    chunk_file_path: str, max_retries: int = 5, prompt: str | None = None
+) -> dict:
     """
     Sends a single audio chunk to Groq Whisper Large v3.
     Retry policy maps onto transient-vs-permanent failure:
@@ -61,11 +63,14 @@ def transcribe_chunk_with_backoff(chunk_file_path: str, max_retries: int = 5) ->
     for attempt in range(max_retries):
         try:
             with open(chunk_file_path, "rb") as audio_file:
-                response = client.audio.transcriptions.create(
-                    file=(os.path.basename(chunk_file_path), audio_file.read()),
-                    model="whisper-large-v3",
-                    response_format="verbose_json"  # per-segment timestamps + confidence fields
-                )
+                kwargs = {
+                    "file": (os.path.basename(chunk_file_path), audio_file.read()),
+                    "model": "whisper-large-v3",
+                    "response_format": "verbose_json",
+                }
+                if prompt:
+                    kwargs["prompt"] = prompt
+                response = client.audio.transcriptions.create(**kwargs)
             # SDK returns an object; cast down to a raw primitive dict contract
             return response.model_dump()
 
@@ -109,7 +114,7 @@ def transcribe_chunk_with_backoff(chunk_file_path: str, max_retries: int = 5) ->
     ) from last_error
 
 
-def transcribe_chunk(chunk_file_path: str) -> dict:
+def transcribe_chunk(chunk_file_path: str, prompt: str | None = None) -> dict:
     """
     Transcribe a chunk via the backoff loop, with a FLAC->WAV last resort.
 
@@ -120,7 +125,7 @@ def transcribe_chunk(chunk_file_path: str) -> dict:
     failure is not re-attempted as WAV — a different container can't fix those.
     """
     try:
-        return transcribe_chunk_with_backoff(chunk_file_path)
+        return transcribe_chunk_with_backoff(chunk_file_path, prompt=prompt)
     except RuntimeError as exc:
         # The loop wraps the underlying API error as __cause__; only a persistent
         # server error (5xx) is worth the WAV re-encode.
@@ -139,7 +144,7 @@ def transcribe_chunk(chunk_file_path: str) -> dict:
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
             )
             # max_retries=1: the WAV is the last resort; one clean attempt, no storm.
-            result = transcribe_chunk_with_backoff(wav_path, max_retries=1)
+            result = transcribe_chunk_with_backoff(wav_path, max_retries=1, prompt=prompt)
             logger.info(f"WAV fallback SUCCEEDED for {os.path.basename(chunk_file_path)}.")
             return result
         finally:
@@ -172,7 +177,22 @@ def resolve_engine(video_id: str) -> str:
     return engine
 
 
-def transcribe_chunk_routed(chunk_file_path: str, engine: str) -> dict:
+def resolve_prompt(video_id: str) -> str | None:
+    """Read video title from meta.json to give Groq Whisper proper-noun context."""
+    meta_path = config.video_paths(video_id)["meta"]
+    if not os.path.exists(meta_path):
+        return None
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            title = (json.load(f).get("title") or "").strip()
+        return title[:200] if title else None
+    except (json.JSONDecodeError, OSError):
+        return None
+
+
+def transcribe_chunk_routed(
+    chunk_file_path: str, engine: str, prompt: str | None = None
+) -> dict:
     """
     Engine-agnostic transcription front door. BOTH branches return the SAME
     Groq-cache contract so merge.py never learns which engine ran (ADR-001):
@@ -189,7 +209,7 @@ def transcribe_chunk_routed(chunk_file_path: str, engine: str) -> dict:
     if engine == "sarvam":
         return transcribe_sarvam_batch(chunk_file_path)
 
-    payload = transcribe_chunk(chunk_file_path)  # Groq raw verbose_json dump
+    payload = transcribe_chunk(chunk_file_path, prompt=prompt)  # Groq raw verbose_json dump
     for seg in payload.get("segments", []):
         seg.setdefault("confidence_source", "groq")
     return payload
@@ -225,6 +245,7 @@ def transcribe_video(video_id: str) -> dict:
     # Resolve the ASR engine ONCE per video from its language tag, then reuse it
     # for every chunk of this video.
     engine = resolve_engine(video_id)
+    prompt = resolve_prompt(video_id)
 
     transcribed = skipped = missing = failed = 0
 
@@ -247,7 +268,7 @@ def transcribe_video(video_id: str) -> dict:
             logger.info(f"Transmitting stream chunk to cloud gateway: {chunk_file_name}")
 
             try:
-                raw_api_payload = transcribe_chunk_routed(raw_chunk_path, engine)
+                raw_api_payload = transcribe_chunk_routed(raw_chunk_path, engine, prompt=prompt)
 
                 # Store the exact primitive JSON footprint to local disk
                 with open(response_cache_path, 'w', encoding='utf-8') as cache_f:

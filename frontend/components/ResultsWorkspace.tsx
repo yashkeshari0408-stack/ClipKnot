@@ -263,6 +263,11 @@ export function ResultsWorkspace({
                             <p className="transcript-snippet">
                               <HighlightText text={hit.text} query={searchedQuery} />
                             </p>
+                            {hit.ai_reason && (
+                              <p className="mt-1 text-xs text-emerald-700">
+                                AI: {hit.ai_reason}
+                              </p>
+                            )}
 
                             <div className="result-footer-row">
                               <span

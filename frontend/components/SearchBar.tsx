@@ -17,6 +17,7 @@ type SearchBarProps = {
   searchState: SearchState;
   searchError: string;
   videoFilter: string;
+  aiFilter: boolean;
   groups: VideoSearchGroup[];
   indexedVideos: IndexedVideo[];
   samples: string[];
@@ -24,6 +25,7 @@ type SearchBarProps = {
   onQueryChange: (value: string) => void;
   onClearQuery: () => void;
   onVideoFilterChange: (value: string) => void;
+  onAiFilterChange: (value: boolean) => void;
   onSubmit: (event: FormEvent<HTMLFormElement>) => void;
   onSelectSample: (sample: string) => void;
 };
@@ -34,6 +36,7 @@ export function SearchBar({
   searchState,
   searchError,
   videoFilter,
+  aiFilter,
   groups,
   indexedVideos,
   samples,
@@ -41,6 +44,7 @@ export function SearchBar({
   onQueryChange,
   onClearQuery,
   onVideoFilterChange,
+  onAiFilterChange,
   onSubmit,
   onSelectSample,
 }: SearchBarProps) {
@@ -140,6 +144,16 @@ export function SearchBar({
               </button>
             ))}
           </div>
+
+          <label className="flex items-center gap-1.5 text-xs text-gray-600 select-none cursor-pointer">
+            <input
+              type="checkbox"
+              checked={aiFilter}
+              onChange={(e) => onAiFilterChange(e.target.checked)}
+              disabled={!ready}
+            />
+            AI Filter
+          </label>
 
           {activeFilterOption && (
             <div className="active-filter-pill">

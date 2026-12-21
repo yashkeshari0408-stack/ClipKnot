@@ -58,12 +58,14 @@ export function searchTranscripts(
   query: string,
   maxVideos = 10,
   perVideoK = 4,
+  aiFilter = false,
   signal?: AbortSignal,
 ) {
   const params = new URLSearchParams({
     q: query,
     max_videos: String(maxVideos),
     per_video_k: String(perVideoK),
+    ai_filter: String(aiFilter),
   });
   return request<SearchResponse>(`/search?${params}`, { signal });
 }

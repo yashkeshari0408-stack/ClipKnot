@@ -13,11 +13,13 @@ Note: startup takes ~100s while the model loads. Hit GET /health to know when
 
 import sys
 import os
+import json
 import uuid
 import shutil
 import logging
 from contextlib import asynccontextmanager, closing
 
+import httpx
 from fastapi import FastAPI, Query, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -42,6 +44,7 @@ class SearchHit(BaseModel):
     video_id: str | None = None
     title: str | None = None
     source_url: str | None = None
+    ai_reason: str | None = None
 
 
 class VideoSearchGroup(BaseModel):
@@ -159,12 +162,75 @@ def _lexical_bonus(query: str, text: str, title: str | None) -> float:
     return bonus
 
 
+def _gemini_filter_groups(query: str, groups: list[VideoSearchGroup]) -> list[VideoSearchGroup]:
+    """Use Gemini Flash to keep only clips that genuinely match the user's query."""
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key or not groups:
+        return groups
+
+    candidates = []
+    index_map: list[tuple[int, int]] = []  # (group_idx, hit_idx)
+    for gi, g in enumerate(groups):
+        for hi, h in enumerate(g.hits):
+            cid = len(candidates)
+            index_map.append((gi, hi))
+            candidates.append(f"[{cid}] ({g.title or g.video_id}) {h.text}")
+
+    prompt = (
+        f"User query: {query}\n\n"
+        "You are filtering broadcast transcript clips for a newsroom editor.\n"
+        "Return ONLY JSON: {\"keep\": [{\"id\": <int>, \"reason\": \"<short 1-line reason>\"}]}\n"
+        "Keep ONLY clips that genuinely discuss or match the user's query (including Hindi/Hinglish/English).\n"
+        "Drop off-topic or coincidental matches.\n\n"
+        "Candidates:\n" + "\n".join(candidates)
+    )
+    try:
+        resp = httpx.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key={api_key}",
+            json={
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {"responseMimeType": "application/json", "temperature": 0.0},
+            },
+            timeout=15.0,
+        )
+        resp.raise_for_status()
+        raw_text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+        kept_items = json.loads(raw_text).get("keep", [])
+    except Exception as exc:
+        logger.warning("Gemini AI filter failed (%s); returning unfiltered groups.", exc)
+        return groups
+
+    reasons_by_pos: dict[tuple[int, int], str] = {}
+    for item in kept_items:
+        cid = item.get("id")
+        if isinstance(cid, int) and 0 <= cid < len(index_map):
+            reasons_by_pos[index_map[cid]] = str(item.get("reason", "")).strip()
+
+    filtered_groups: list[VideoSearchGroup] = []
+    for gi, g in enumerate(groups):
+        kept_hits = []
+        for hi, h in enumerate(g.hits):
+            if (gi, hi) in reasons_by_pos:
+                h.ai_reason = reasons_by_pos[(gi, hi)] or None
+                kept_hits.append(h)
+        if kept_hits:
+            filtered_groups.append(VideoSearchGroup(
+                video_id=g.video_id,
+                title=g.title,
+                source_url=g.source_url,
+                top_score=kept_hits[0].score,
+                hits=kept_hits,
+            ))
+    return filtered_groups
+
+
 @app.get("/search", response_model=SearchResponse)
 def search(
     q: str = Query(..., min_length=1, description="search query (Hindi/English/Hinglish)"),
     max_videos: int = Query(config.DEFAULT_MAX_VIDEOS, ge=1, le=50),
     per_video_k: int = Query(config.DEFAULT_GROUP_SIZE, ge=1, le=20),
     min_score: float = Query(0.0, ge=0.0, le=1.0),
+    ai_filter: bool = Query(False, description="Filter/rerank candidates with Gemini Flash"),
 ):
     if not getattr(app.state, "ready", False):
         raise HTTPException(status_code=503, detail="Model still loading, try again shortly.")
@@ -235,6 +301,8 @@ def search(
         key=lambda g: max(h.score + _lexical_bonus(q, h.text, h.title) for h in g.hits),
         reverse=True,
     )
+    if ai_filter:
+        groups = _gemini_filter_groups(q, groups)
     flat_hits = sorted(
         (h for g in groups for h in g.hits),
         key=lambda h: h.score,
