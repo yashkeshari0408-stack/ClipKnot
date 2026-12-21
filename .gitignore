@@ -10,6 +10,7 @@ data/chunks/
 data/transcripts/
 data/qdrant_storage/
 data/videos
+data/eval/
 *.log
 frontend/.env.local
 docs/Progress.md
